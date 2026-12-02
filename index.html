@@ -888,17 +888,20 @@ body.has-bsel #editor{caret-color:transparent}
 const $ = id => document.getElementById(id);
 const editor = $('editor'), titleEl = $('title');
 /* ---------- 帳面（ノートを分ける。帳面ごとに保存場所が別なので、開いた帳面の分だけ読みこむ＝速い） ----------
-   帳面の一覧はこのブラウザの localStorage（hikae-books）。いつもの帳面（id ''）は前からの保存場所そのまま */
+   帳面の一覧はこのブラウザの localStorage（hikae-books）。いつもの帳面（id ''）は前からの保存場所そのまま
+   一覧は同期でドライブの books.json とそろえる（1つの帳面 = {id, name, t＝最後に変えた時刻, del＝消した}） */
 const BOOKS_KEY = 'hikae-books', BOOK_KEY = 'hikae-book';
-function bookList() { let a; try { a = JSON.parse(localStorage.getItem(BOOKS_KEY) || '[]') } catch { a = [] } if (!Array.isArray(a)) a = []; if (!a.some(b => b.id === '')) a.unshift({id: '', name: 'いつもの帳面'}); return a }
-function saveBookList(a) { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(a)) } catch {} }
+function bookRaw() { let a; try { a = JSON.parse(localStorage.getItem(BOOKS_KEY) || '[]') } catch { a = [] } if (!Array.isArray(a)) a = []; if (!a.some(b => b.id === '')) a.unshift({id: '', name: 'いつもの帳面', t: 0}); return a }
+function bookList() { return bookRaw().filter(b => !b.del) }
+function saveBookList(a, changed = true) { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(a)); if (changed) localStorage.setItem('hikae-books-dirty', '1') } catch {} }
 function bookDbName(id) { return id ? 'personal-notes__' + id : 'personal-notes' }
 const QR0 = syncFromHash();   // スマホを QR でつなぐとき、どの帳面かも入っている
 let BOOK = (() => {
   let id = '';
   if (QR0) {
-    id = typeof QR0.b === 'string' && /^[\w-]{1,40}$/.test(QR0.b) ? QR0.b : ''; const a = bookList();
-    if (id && !a.some(b => b.id === id)) { a.push({id, name: String(QR0.n || '帳面').slice(0, 40)}); saveBookList(a) }
+    id = typeof QR0.b === 'string' && /^[\w-]{1,40}$/.test(QR0.b) ? QR0.b : ''; const a = bookRaw(), o = a.find(b => b.id === id);
+    if (id && !o) { a.push({id, name: String(QR0.n || '帳面').slice(0, 40), t: 0}); saveBookList(a, false) }
+    else if (o && o.del) { o.del = 0; o.t = Date.now(); saveBookList(a) }
   } else { try { id = localStorage.getItem(BOOK_KEY) || '' } catch {} if (!bookList().some(b => b.id === id)) id = '' }
   try { localStorage.setItem(BOOK_KEY, id) } catch {}
   return id;
@@ -4141,6 +4144,7 @@ async function syncNow() {
     });
     if (nc) { persist(); toast(`PC とスマホで同じページを直していたので、${nc} ページを「（ぶつかった版）」として残しました`, null, 12000) }
     syncErr = ''; sync.last = Date.now(); syncSave();
+    syncBooks();
     if (n || nc) { renderSidebar(); if (folderMode || tagMode || galleryMode) renderPage(); else if (selected() && document.activeElement !== editor && document.activeElement !== titleEl) renderPage() }
     if (!pages.some(p => !p.trashed) && !SYNC_FULL) {} else if (!selected() && !folderMode && !tagMode && !galleryMode) { const f = firstAlive(); if (f) openPage(f.id) }
   } catch (e) {
@@ -4661,18 +4665,51 @@ async function switchBook(id) {
 }
 async function newBook() {
   const name = (prompt('新しい帳面の名前', '') || '').trim(); if (!name) return;
-  const id = 'b' + Date.now().toString(36), a = bookList();
-  a.push({id, name: name.slice(0, 40)}); saveBookList(a);
-  /* ドライブ同期をしているなら、新しい帳面も同じ受付係につなぐ（ドライブには「ヒカエ同期_<id>」フォルダができる） */
-  if (sync) {
-    try { const db = await openBookDb(id); await idbDo(db, 'kv', 'readwrite', tx => tx.objectStore('kv').put({url: sync.url, key: sync.key, pagesUrl: sync.pagesUrl || '', rev: 0, dirty: {}, dels: {}}, 'sync')); db.close() } catch (e) { console.error(e) }
-  }
+  const id = 'b' + Date.now().toString(36), a = bookRaw();
+  a.push({id, name: name.slice(0, 40), t: Date.now()}); saveBookList(a);
+  await bookConnect(id);
   switchBook(id);
 }
+/* ドライブ同期をしているなら、その帳面も同じ受付係につなぐ（ドライブには「ヒカエ同期_<id>」フォルダができる） */
+async function bookConnect(id) {
+  if (!sync) return;
+  try {
+    const db = await openBookDb(id);
+    await idbDo(db, 'kv', 'readwrite', async tx => { const kv = tx.objectStore('kv'), s = await idbReq(kv.get('sync')); if (!s || !s.url) kv.put({url: sync.url, key: sync.key, pagesUrl: sync.pagesUrl || '', rev: 0, dirty: {}, dels: {}}, 'sync') });
+    db.close();
+  } catch (e) { console.error(e) }
+}
 function renameBook() {
-  const a = bookList(), b = a.find(x => x.id === BOOK); if (!b) return;
+  const a = bookRaw(), b = a.find(x => x.id === BOOK); if (!b) return;
   const name = (prompt('帳面の名前', b.name) || '').trim(); if (!name) return;
-  b.name = name.slice(0, 40); saveBookList(a); renderBookName();
+  b.name = name.slice(0, 40); b.t = Date.now(); saveBookList(a); renderBookName(); syncSoon(1000);
+}
+/* 帳面の一覧をドライブとそろえる（変えたとき＋ときどき） */
+let booksBusy = false, booksAt = 0;
+async function syncBooks() {
+  if (!syncReady() || booksBusy) return;
+  if (!lsGet('hikae-books-dirty') && Date.now() - booksAt < 5 * 60000) return;
+  booksBusy = true;
+  try {
+    const r = await syncApi({op: 'books', books: bookRaw()});
+    booksAt = Date.now();
+    if (!Array.isArray(r.books)) return;
+    const local = bookRaw(), had = new Map(local.map(b => [b.id, b]));
+    const merged = r.books.filter(b => b && typeof b.id === 'string' && /^[\w-]{0,40}$/.test(b.id));
+    local.forEach(b => { if (!merged.some(x => x.id === b.id)) merged.push(b) });   // 送ったあとに作った分
+    saveBookList(merged, false);
+    try { localStorage.removeItem('hikae-books-dirty') } catch {}
+    for (const b of merged) {
+      const o = had.get(b.id);
+      if (!b.del && (!o || o.del)) await bookConnect(b.id);   // ほかの端末で作った帳面
+      if (b.del && o && o.gone) b.gone = 1;   // この端末ではもう消してある
+      if (b.del && b.id && b.id !== BOOK && !b.gone) { indexedDB.deleteDatabase(bookDbName(b.id)); b.gone = 1; saveBookList(merged, false) }   // ほかの端末で消した帳面
+    }
+    renderBookName();
+    const me = merged.find(b => b.id === BOOK);
+    if (BOOK && me && me.del) { toast('この帳面はほかの端末で消されました。いつもの帳面にもどります', null, 6000); setTimeout(() => { lsSet(BOOK_KEY, ''); location.reload() }, 2500) }
+  } catch (e) { console.warn('帳面の一覧をそろえられませんでした', e) }
+  finally { booksBusy = false }
 }
 /* 帳面を消す（いつもの帳面は消せない）。中のページもこのブラウザから消える */
 async function deleteBook() {
@@ -4686,7 +4723,7 @@ async function deleteBook() {
   try { store.db && store.db.close() } catch {}
   store.db = null; pages = []; current = null; folderMode = null;   // 閉じるときの保存で何も書かないように
   await new Promise(res => { const r = indexedDB.deleteDatabase(bookDbName(id)); r.onsuccess = r.onerror = r.onblocked = () => res() });
-  saveBookList(bookList().filter(b => b.id !== id));
+  { const a = bookRaw(), b = a.find(x => x.id === id); if (b) { b.del = 1; b.gone = 1; b.t = Date.now() } saveBookList(a) }   // 消した印は残す（ほかの端末にも伝える）
   try { localStorage.removeItem(UI_KEY); localStorage.removeItem(LS_KEY); localStorage.removeItem(TAGMETA_KEY) } catch {}
   lsSet(BOOK_KEY, ''); location.reload();
 }
