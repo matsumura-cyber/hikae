@@ -1893,6 +1893,63 @@ function duplicatePage(id) {
   persist(); openPage(copies[0].id);
   toast('ページを複製しました');
 }
+/* ページ ⇄ フォルダ
+   ページ→フォルダ：いちばん外がわのトグル1つずつが、中のページになる（▶の行＝ページの名前、中身＝本文）。
+     トグル以外の文やカバーは、同じ名前のページにまとめて先頭に置く。
+   フォルダ→ページ：中のページがトグルになる（中のフォルダは、トグルの中のトグルに）。中のページはゴミ箱へ（元に戻せる） */
+const FOLDER_ONLY = ['cols', 'view', 'sort', 'hide', 'colw'];
+function hasToggles(p) { return !!p && !isFolder(p) && /<details[\s>]/i.test(p.html || '') }
+function pageToFolder(id) {
+  save();
+  const p = byId(id); if (!p || isFolder(p)) return;
+  if (p._lazy) { toast('このページはまだ読みこみ中です。少し待ってからもう一度どうぞ'); return }
+  const d = document.createElement('div'); d.innerHTML = p.html || '';
+  const kids = [], rest = [];
+  [...d.children].forEach(el => {
+    if (el.tagName !== 'DETAILS') { if (!isEmptyBlock(el)) rest.push(el.outerHTML); return }
+    const sm = el.querySelector(':scope>summary'), body = el.querySelector(':scope>.toggle-body');
+    const html = body ? body.innerHTML : [...el.children].filter(c => c !== sm).map(c => c.outerHTML).join('');
+    kids.push({title: (sm ? sm.textContent : '').replace(/\s+/g, ' ').trim(), html: html.trim() || '<p><br></p>'});
+  });
+  if (!kids.length) { toast('このページには、ページにできるトグルがありません'); return }
+  const old = copyPage(p), now = Date.now(), made = [];
+  if (rest.length || p.cover) made.push({id: uid(), parent: p.id, title: pageTitle(p), html: rest.join('') || '<p><br></p>', ...(p.cover ? {cover: p.cover} : {}), created: p.created || now, updated: now});
+  kids.forEach(k => made.push({id: uid(), parent: p.id, title: k.title, html: k.html, created: now, updated: now}));
+  p.title = pageTitle(p); p.type = 'folder'; p.updated = now;
+  delete p.html; delete p.cover; delete p.wide;
+  pages.splice(pages.indexOf(p) + 1, 0, ...made);
+  expanded.add(p.id); persist(); saveUi(); openFolder(p.id);
+  toast(`フォルダに変えて、トグル ${kids.length} 個をページにしました`, {label:'元に戻す', run: () => {
+    const ids = new Set(made.map(m => m.id));
+    for (let i = pages.length - 1; i >= 0; i--) if (ids.has(pages[i].id)) pages.splice(i, 1);
+    const q = byId(id); if (!q) return;
+    Object.keys(q).forEach(k => delete q[k]); Object.assign(q, old);
+    persist(); openPage(id);
+  }}, 9000);
+}
+function folderToPage(id) {
+  save();
+  const f = byId(id); if (!isFolder(f)) return;
+  if (f.inbox) { toast('ヒカエ箱はページに変えられません'); return }
+  const all = descendants(id, true).map(byId).filter(Boolean);
+  if (all.some(x => x._lazy)) { toast('中のページをまだ読みこんでいます。少し待ってからもう一度どうぞ'); return }
+  const tog = x => `<details><summary>${esc(pageTitle(x))}</summary><div class="toggle-body">${(isFolder(x) ? kidsOf(x.id).map(tog).join('') : (x.html || '').trim()) || '<p><br></p>'}</div></details>`;
+  const kids = kidsOf(id);
+  const old = copyPage(f), now = Date.now(), gone = kids.map(k => k.id);
+  /* 先頭にフォルダと同じ名前のページがあれば（フォルダに変えたときの「トグル以外の文」）、トグルにせず本文の頭に置く */
+  const head = kids[0] && !isFolder(kids[0]) && pageTitle(kids[0]) === pageTitle(f) ? kids[0] : null;
+  f.html = ((head ? (head.html || '') : '') + kids.filter(k => k !== head).map(tog).join('')) || '<p><br></p>';
+  if (head && head.cover) f.cover = head.cover;
+  delete f.type; FOLDER_ONLY.forEach(k => delete f[k]); f.updated = now;
+  kids.forEach(k => { k.trashed = true; k.trashedAt = now });
+  persist(); openPage(id);
+  toast(`ページに変えて、中の ${kids.length} 個をトグルにしました（中のページはゴミ箱へ）`, {label:'元に戻す', run: () => {
+    gone.forEach(k => { const x = byId(k); if (x) { x.trashed = false; delete x.trashedAt } });
+    const q = byId(id); if (!q) return;
+    Object.keys(q).forEach(k => delete q[k]); Object.assign(q, old);
+    persist(); openFolder(id);
+  }}, 9000);
+}
 function openPageMenu(id, rect) {
   const p = byId(id);
   if (isFolder(p)) {
@@ -1903,6 +1960,7 @@ function openPageMenu(id, rect) {
       {icon:'↪', label:'フォルダへ移動…', run: () => openMoveMenu(id, rect)},
       {icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs(descendants(id, true))},
       {icon:'🔎', label:'リンクのないページは、ウェブ検索でサムネをつける', run: () => addSearchThumbs(descendants(id, true))},
+      ...(p.inbox ? [] : [{icon:'📄', label:'ページに変える（中のページはトグルに）', run: () => folderToPage(id)}]),
       {sep:1},
       {icon:'🗑', label:'フォルダをゴミ箱に移動', danger:1, run: () => trashPage(id)}
     ]);
@@ -1914,6 +1972,7 @@ function openPageMenu(id, rect) {
     {icon:'⧉', label:'複製', run: () => duplicatePage(id)},
     ...(needsThumb(p) ? [{icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs([id])}] : []),
     ...(needsSearch(p) ? [{icon:'🔎', label:'ウェブ検索でサムネをつける', run: () => addSearchThumbs([id])}] : []),
+    ...(hasToggles(p) ? [{icon:'📂', label:'フォルダに変える（トグルはページに）', run: () => pageToFolder(id)}] : []),
     {sep:1},
     {icon:'🗑', label:'ゴミ箱に移動', danger:1, run: () => trashPage(id)}
   ]);
@@ -3589,6 +3648,7 @@ $('moreBtn').onclick = e => {
     {icon:'⧉', label:'複製', run: () => duplicatePage(p.id)},
     ...(needsThumb(p) ? [{icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs([p.id])}] : []),
     ...(needsSearch(p) ? [{icon:'🔎', label:'ウェブ検索でサムネをつける', run: () => addSearchThumbs([p.id])}] : []),
+    ...(hasToggles(p) ? [{icon:'📂', label:'フォルダに変える（トグルはページに）', run: () => pageToFolder(p.id)}] : []),
     {sep:1},
     {icon:'🗑', label:'ゴミ箱に移動', danger:1, run: () => trashPage(p.id)}
   ]);
