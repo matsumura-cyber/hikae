@@ -4192,6 +4192,22 @@ async function syncConnect(url, key, pagesUrl) {
   if (pages.length) await syncWriteLocal(pages, [], true);
   syncShow(); syncNow();
 }
+/* 受付係のアドレスだけ変える（「新しいデプロイ」でアドレスが変わったとき。送り直しはしない）。ほかの帳面も同じアドレスにそろえる */
+async function syncChangeUrl(u) {
+  u = String(u || '').trim();
+  if (!syncUrlOk(u)) throw Error('受付係のアドレスの形がちがいます（https://script.google.com/macros/s/…/exec）');
+  const old = sync.url; sync.url = u;
+  try { await syncApi({op: 'ping'}) } catch (e) { sync.url = old; throw e }
+  syncSave();
+  for (const b of bookList()) {
+    if (b.id === BOOK) continue;
+    try {
+      const db = await openBookDb(b.id);
+      await idbDo(db, 'kv', 'readwrite', async tx => { const kv = tx.objectStore('kv'), s = await idbReq(kv.get('sync')); if (s && s.url === old) { s.url = u; kv.put(s, 'sync') } });
+      db.close();
+    } catch (e) { console.error(e) }
+  }
+}
 function syncDisconnect() {
   sync = null; clearTimeout(syncTimer); syncErr = '';
   if (store.db) store.set('sync', null).catch(() => {});
@@ -4234,6 +4250,17 @@ function renderSyncModal() {
     h('p', {class: 'sy-note', text: `最後にそろえた時刻：${last}　／　ほかの端末の分を最後に受け取った時刻：${sync.lastPull ? fmtFull(sync.lastPull) : 'まだ'}`}));
   const now = h('button', {class: 'sy-btn main', text: '今すぐそろえる'}); now.onclick = () => { syncErr = ''; syncNow() };
   const acts = h('div', {class: 'sy-acts'}, now);
+  /* いまつないでいる受付係のアドレス（Apps Script の「デプロイを管理」に出るアドレスと見くらべる） */
+  const um = /\/s\/([\w-]+)\/exec/.exec(sync.url || ''), uid6 = um ? um[1].slice(-8) : '';
+  const chg = h('button', {class: 'sy-btn quiet', text: 'アドレスを変える…'});
+  const umsg = h('p', {class: 'sy-msg'});
+  chg.onclick = async () => {
+    const v = prompt('新しい受付係のアドレス（https://script.google.com/macros/s/…/exec）', ''); if (!v) return;
+    chg.disabled = true; umsg.textContent = 'たしかめています…';
+    try { await syncChangeUrl(v); syncErr = ''; renderSyncModal(); toast('受付係のアドレスを変えました'); syncNow() }
+    catch (e) { umsg.textContent = '⚠ ' + (e.message || e) } finally { chg.disabled = false }
+  };
+  box.append(h('p', {class: 'sy-note', text: `つないでいる受付係：…/s/…${uid6}/exec（デプロイを管理に出るアドレスの最後と同じか見てください）`}), h('div', {class: 'sy-acts'}, chg), umsg);
   if (SYNC_FULL) {
     const pu = h('input', {class: 'sy-in', placeholder: 'https://アカウント名.github.io/hikae/', value: sync.pagesUrl || ''});
     const qr = h('div', {class: 'sy-qr'});
