@@ -1117,8 +1117,17 @@ function renderTreeBar() {
   bar.replaceChildren(h('span', {text: `${treeSel.size}件 選択中`}),
     ...(folders.length ? [b('▼ 開く', '選んだフォルダをまとめて開く（→キー）', () => setFoldersOpen(folders, true)),
                           b('▶ 閉じる', '選んだフォルダをまとめて閉じる（←キー）', () => setFoldersOpen(folders, false))] : []),
+    b('↪ 移動', '選んだものをまとめてフォルダへ移動', () => { const ids = treeTops(); if (ids.length) openMoveMenu(ids[0], bar.getBoundingClientRect()) }),
+    b('📒', '選んだものをまとめて別の帳面へ移す', () => { const ids = treeTops(); if (ids.length) showMenu(bar.getBoundingClientRect(), moveToBookItems(ids[0])) }),
     b('✕', '選ぶのをやめる（Esc）', clearTreeSel));
 }
+/* 選んだものの中で、親が選ばれていないもの（並び順のまま） */
+function treeTops() {
+  const sel = new Set([...treeSel].filter(id => alive(byId(id))));
+  return pages.filter(p => sel.has(p.id) && ![...sel].some(a => a !== p.id && isInside(p.id, a))).map(p => p.id);
+}
+/* 操作の対象：選んでいる中の1つなら、選んだもの全部 */
+function treeTargets(id) { return treeSel.size > 1 && treeSel.has(id) ? treeTops() : [id] }
 document.addEventListener('keydown', e => {
   if (!treeSel.size || e.isComposing) return;
   const t = e.target; if (t.closest && t.closest('input,textarea,[contenteditable="true"],[contenteditable=""]')) return;
@@ -1214,19 +1223,22 @@ function folderChoices(excludeId) {
 }
 function openMoveMenu(id, rect) {
   const p = byId(id); if (!p) return;
-  const items = [{header:'移動先のフォルダ'}];
-  items.push({icon:'⤒', label:'いちばん上（フォルダの外）', on: !p.parent, run: () => moveToFolder(id, null)});
-  const list = folderChoices(isFolder(p) ? id : null);
+  const ids = treeTargets(id), many = ids.length > 1;
+  const items = [{header: many ? `${ids.length} 件の移動先` : '移動先のフォルダ'}];
+  items.push({icon:'⤒', label:'いちばん上（フォルダの外）', on: !many && !p.parent, run: () => moveToFolder(ids, null)});
+  const list = folderChoices(null).filter(({f}) => !ids.some(x => isInside(f.id, x)));
   if (!list.length) items.push({icon:'', label:'フォルダがありません（左の「ページ」の横の📁で作れます）', run: () => {}});
-  list.forEach(({f, depth}) => items.push({icon:'📁', label: '　'.repeat(depth) + pageTitle(f), on: p.parent === f.id, run: () => moveToFolder(id, f.id)}));
+  list.forEach(({f, depth}) => items.push({icon:'📁', label: '　'.repeat(depth) + pageTitle(f), on: !many && p.parent === f.id, run: () => moveToFolder(ids, f.id)}));
   showMenu(rect, items);
 }
-function moveToFolder(id, fid) {
-  const p = byId(id); if (!p || (fid && isInside(fid, id))) return;
-  pages.splice(pages.indexOf(p), 1); p.parent = fid; pages.push(p);
+function moveToFolder(ids, fid) {
+  const ps = [].concat(ids).map(byId).filter(p => p && !(fid && isInside(fid, p.id)));
+  if (!ps.length) return;
+  ps.forEach(p => { pages.splice(pages.indexOf(p), 1); p.parent = fid; pages.push(p) });
   if (fid) expanded.add(fid);
+  if (ps.length > 1) treeSel.clear();
   persist(); saveUi(); renderSidebar(); updateCrumb();
-  toast(fid ? `「${pageTitle(byId(fid))}」に移動しました` : 'フォルダの外に移動しました');
+  toast((ps.length > 1 ? `${ps.length} 件を` : '') + (fid ? `「${pageTitle(byId(fid))}」に移動しました` : 'フォルダの外に移動しました'));
 }
 /* サイドバーのドラッグで並べ替え・入れ子 */
 let dragId = null, dropTarget = null;
@@ -1239,7 +1251,7 @@ tree.addEventListener('dragover', e => {
   e.preventDefault(); clearDropMarks(); dropTarget = null;
   const r = e.target.closest('.node');
   if (!r) { tree.classList.add('drop-root'); return }
-  if (isInside(r.dataset.id, dragId)) return;
+  if (treeTargets(dragId).some(x => isInside(r.dataset.id, x))) return;
   const rect = r.getBoundingClientRect(), y = (e.clientY - rect.top) / rect.height;
   const pos = isFolder(byId(r.dataset.id)) ? (y < .28 ? 'before' : y > .72 && !expanded.has(r.dataset.id) ? 'after' : 'inside') : (y < .5 ? 'before' : 'after');
   r.classList.add('drop-' + pos); dropTarget = {id: r.dataset.id, pos};
@@ -1250,18 +1262,20 @@ tree.addEventListener('drop', e => {
   e.preventDefault();
   const onRow = e.target.closest('.node');
   if (onRow && !dropTarget) { clearDropMarks(); return }
-  movePage(dragId, onRow ? dropTarget : null); clearDropMarks();
+  movePage(treeTargets(dragId), onRow ? dropTarget : null); clearDropMarks();
 });
 document.addEventListener('dragend', () => { dragId = null; dropTarget = null; clearDropMarks() });
-function movePage(id, tgt) {
-  const p = byId(id); if (!p) return;
-  pages.splice(pages.indexOf(p), 1);
-  if (!tgt) { p.parent = null; pages.push(p) }
+function movePage(id, tgt) {   // id は1つでも、いくつか（配列）でもよい
+  const ps = [].concat(id).map(byId).filter(Boolean); if (!ps.length) return;
+  if (tgt && ps.some(p => isInside(tgt.id, p.id))) return;
+  ps.forEach(p => pages.splice(pages.indexOf(p), 1));
+  if (!tgt) ps.forEach(p => { p.parent = null; pages.push(p) });
   else {
     const t = byId(tgt.id);
-    if (tgt.pos === 'inside') { p.parent = t.id; expanded.add(t.id); pages.push(p) }
-    else { p.parent = t.parent; const i = pages.indexOf(t); pages.splice(tgt.pos === 'before' ? i : i + 1, 0, p) }
+    if (tgt.pos === 'inside') { ps.forEach(p => { p.parent = t.id; pages.push(p) }); expanded.add(t.id) }
+    else { ps.forEach(p => p.parent = t.parent); const i = pages.indexOf(t); pages.splice(tgt.pos === 'before' ? i : i + 1, 0, ...ps) }
   }
+  if (ps.length > 1) treeSel.clear();
   persist(); saveUi(); renderSidebar(); updateCrumb();
 }
 
@@ -4742,22 +4756,26 @@ function moveToBookItems(id) {
 }
 async function moveToBook(id, target) {
   save();
-  let p = byId(id); if (!p) return;
-  if (p.inbox) { toast('ヒカエ箱は移せません（中のページは移せます）'); return }
+  const picked = treeTargets(id).map(byId).filter(x => x && !x.inbox);
+  if (!picked.length) { toast('ヒカエ箱は移せません（中のページは移せます）'); return }
   /* 移したあと空になるフォルダ（子ページつきのページは「同じ名前のフォルダ＋ページ」になっている）は、いっしょに移す */
-  for (;;) {
-    const par = p.parent && byId(p.parent);
-    if (!par || !isFolder(par) || par.inbox || pages.some(x => x.parent === par.id && x.id !== p.id && !x.trashed)) break;
-    p = par;
-  }
-  id = p.id;
-  const list = descendants(id).map(byId).filter(Boolean);
+  const moving = new Set(picked.map(x => x.id));
+  let roots = picked.map(p => {
+    for (;;) {
+      const par = p.parent && byId(p.parent);
+      if (!par || !isFolder(par) || par.inbox || pages.some(x => x.parent === par.id && !moving.has(x.id) && !x.trashed)) return p;
+      moving.add(par.id); p = par;
+    }
+  });
+  roots = [...new Set(roots)]; roots = roots.filter(r => !roots.some(o => o !== r && isInside(r.id, o.id)));
+  const rootIds = new Set(roots.map(r => r.id));
+  const list = [...new Set(roots.flatMap(r => descendants(r.id)))].map(byId).filter(Boolean);
   if (list.some(x => x._lazy)) { toast('まだ本文を読みこんでいないページがあるので、ここでは移せません（PC で移してください）', null, 8000); return }
-  if (!confirm(`「${pageTitle(p)}」${list.length > 1 ? `と中の ${list.length - 1} ページ` : ''}を「${bookName(target)}」の帳面へ移します。\nこの帳面からはなくなります。よろしいですか？`)) return;
+  const what = roots.length > 1 ? `${roots.length} 件（中のページもふくめて ${list.length} ページ）` : `「${pageTitle(roots[0])}」${list.length > 1 ? `と中の ${list.length - 1} ページ` : ''}`;
+  if (!confirm(`${what}を「${bookName(target)}」の帳面へ移します。\nこの帳面からはなくなります。よろしいですか？`)) return;
   setStatus('移しています…');
   const now = Date.now();
-  const copies = list.map(x => { const c = copyPage(x); c.sv = Math.max(now, (c.sv || 0) + 1); for (const k of Object.keys(c)) if (k[0] === '_') delete c[k]; return c });
-  copies[0].parent = null;
+  const copies = list.map(x => { const c = copyPage(x); c.sv = Math.max(now, (c.sv || 0) + 1); for (const k of Object.keys(c)) if (k[0] === '_') delete c[k]; if (rootIds.has(c.id)) c.parent = null; return c });
   try {
     const db = await openBookDb(target);
     await idbDo(db, ['page', 'kv'], 'readwrite', async tx => {
@@ -4773,7 +4791,7 @@ async function moveToBook(id, target) {
   } catch (e) { console.error(e); setStatus('⚠ 移せませんでした'); toast('⚠ 移せませんでした：' + (e.message || e), null, 10000); return }
   const gone = new Set(list.map(x => x.id));
   pages = pages.filter(x => !gone.has(x.id));
-  gone.forEach(x => expanded.delete(x));
+  gone.forEach(x => { expanded.delete(x); treeSel.delete(x) });
   persist(); persistTags();
   if (folderMode && gone.has(folderMode)) folderMode = null;
   if (!folderMode && (!selected() || gone.has(current))) { const next = firstAlive(); if (next) openPage(next.id); else createPage() }
