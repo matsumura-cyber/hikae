@@ -3106,7 +3106,9 @@ hDrag.addEventListener('pointerdown', e => {
   if (!hTarget || !editor.contains(hTarget)) return;
   e.preventDefault();
   if (e.shiftKey) { shiftSelectTo(hTarget); return }
-  if (!bsel.includes(hTarget)) clearBlockSel();
+  /* 選んでいるブロック（トグルなど）の中の行のつまみを押したときも、選んだまま全部をまとめて動かす・メニューを出す */
+  const own = bsel.find(x => x === hTarget || x.contains(hTarget));
+  if (own) hTarget = own; else clearBlockSel();
   dragState = {x: e.clientX, y: e.clientY, moved: false, drop: null};
   hDrag.setPointerCapture(e.pointerId);
 });
