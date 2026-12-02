@@ -72,6 +72,11 @@ body.side-collapsed aside{display:none}
 body.side-resizing{cursor:col-resize;user-select:none}
 #brand{display:flex;align-items:center;gap:8px;padding:16px 8px 8px 16px;font-weight:700;color:var(--text);letter-spacing:.01em}
 #brand .logo{width:24px;height:24px;border-radius:var(--r);background:var(--text);color:var(--bg);display:grid;place-items:center;font-size:12px;font-weight:700}
+#bookBtn{display:flex;align-items:center;gap:6px;min-width:0;font:inherit;color:inherit;border-radius:var(--r);padding:2px 6px;margin-left:-6px;cursor:pointer}
+#bookBtn:hover{background:var(--hover)}
+#bookName{font-weight:500;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#bookName::before{content:'／';margin-right:4px;color:var(--faint)}
+#bookBtn .caret{font-size:10px;color:var(--faint)}
 #closeSide{margin-left:auto;width:28px;height:28px;border-radius:var(--r);color:var(--faint)}
 #closeSide:hover{color:var(--muted)}
 .sidebtn{display:flex;align-items:center;gap:8px;width:calc(100% - 16px);margin:0 8px;text-align:left;border-radius:var(--r);padding:4px 8px;min-height:32px;cursor:pointer}
@@ -750,7 +755,7 @@ body.has-bsel #editor{caret-color:transparent}
 <div id="app">
   <aside id="sidebar">
     <div id="sideResize" title="ドラッグで幅を変える（ダブルクリックで元の幅）"></div>
-    <div id="brand"><span class="logo">ヒ</span>ヒカエ<button id="closeSide" title="サイドバーを閉じる (Ctrl+\)">«</button></div>
+    <div id="brand"><span class="logo">ヒ</span><button id="bookBtn" title="帳面をえらぶ・つくる"><span>ヒカエ</span><span id="bookName" hidden></span><span class="caret">▾</span></button><button id="closeSide" title="サイドバーを閉じる (Ctrl+\)">«</button></div>
     <button class="sidebtn" id="searchBtn"><span class="ic">🔍</span>検索<kbd>Ctrl+K</kbd></button>
     <button class="sidebtn" id="galleryBtn"><span class="ic">🖼</span>画像ギャラリー</button>
     <div id="sideScroll">
@@ -882,7 +887,25 @@ body.has-bsel #editor{caret-color:transparent}
    ========================================================= */
 const $ = id => document.getElementById(id);
 const editor = $('editor'), titleEl = $('title');
-const LS_KEY = 'personal-notes-v1', UI_KEY = 'personal-notes-ui', THEME_KEY = 'personal-notes-theme';
+/* ---------- 帳面（ノートを分ける。帳面ごとに保存場所が別なので、開いた帳面の分だけ読みこむ＝速い） ----------
+   帳面の一覧はこのブラウザの localStorage（hikae-books）。いつもの帳面（id ''）は前からの保存場所そのまま */
+const BOOKS_KEY = 'hikae-books', BOOK_KEY = 'hikae-book';
+function bookList() { let a; try { a = JSON.parse(localStorage.getItem(BOOKS_KEY) || '[]') } catch { a = [] } if (!Array.isArray(a)) a = []; if (!a.some(b => b.id === '')) a.unshift({id: '', name: 'いつもの帳面'}); return a }
+function saveBookList(a) { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(a)) } catch {} }
+function bookDbName(id) { return id ? 'personal-notes__' + id : 'personal-notes' }
+const QR0 = syncFromHash();   // スマホを QR でつなぐとき、どの帳面かも入っている
+let BOOK = (() => {
+  let id = '';
+  if (QR0) {
+    id = typeof QR0.b === 'string' && /^[\w-]{1,40}$/.test(QR0.b) ? QR0.b : ''; const a = bookList();
+    if (id && !a.some(b => b.id === id)) { a.push({id, name: String(QR0.n || '帳面').slice(0, 40)}); saveBookList(a) }
+  } else { try { id = localStorage.getItem(BOOK_KEY) || '' } catch {} if (!bookList().some(b => b.id === id)) id = '' }
+  try { localStorage.setItem(BOOK_KEY, id) } catch {}
+  return id;
+})();
+const BOOK_SUFFIX = BOOK ? '__' + BOOK : '';
+function bookName(id = BOOK) { const b = bookList().find(x => x.id === id); return b ? b.name : '帳面' }
+const LS_KEY = 'personal-notes-v1' + BOOK_SUFFIX, UI_KEY = 'personal-notes-ui' + BOOK_SUFFIX, THEME_KEY = 'personal-notes-theme';
 
 const EMOJI = '📄 📝 📌 📎 📁 📂 🗂️ 📒 📓 📔 📕 📗 📘 📙 📚 🗒️ 📅 ✅ ⭐ 🌟 ✨ 💡 🔥 🎯 🚀 🎨 🖌️ ✏️ 🖊️ 🧠 💬 💭 📣 🔔 🔍 🔑 🔒 🛠️ ⚙️ 🧩 🎬 🎥 📷 🖼️ 🎵 🎧 🎮 💻 🖥️ 📱 🏠 🏢 🌈 ☀️ 🌙 ☁️ 🌸 🍀 🌿 🍎 🍙 🍜 ☕ 🍰 🐱 🐶 🐻 🐼 🦊 🐧 ❤️ 💛 💚 💙 💜 😀 😊 😎 🤔 😴 🙌 👍 👀 💪 🎉 🎁 💰 📈 📊 🧾 ✈️ 🚗 🏃 ⚽ 🗻 🎓'.split(' ');
 const COVERS = [
@@ -962,18 +985,18 @@ function setStatus(t) { $('status').textContent = t }
 const PLAINTEXT_OK = (() => { try { const d = document.createElement('div'); d.contentEditable = 'plaintext-only'; return d.contentEditable === 'plaintext-only' } catch { return false } })();
 
 /* ---------- 保存（IndexedDB。使えないときは localStorage） ---------- */
+function dbUpgrade(db) {
+  if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+  if (!db.objectStoreNames.contains('page')) db.createObjectStore('page', {keyPath: 'id'});
+}
 const store = {
   db: null,
   async open() {
     if (!('indexedDB' in window)) return;
     try {
       this.db = await new Promise((res, rej) => {
-        const r = indexedDB.open('personal-notes', 2);
-        r.onupgradeneeded = () => {
-          const db = r.result;
-          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
-          if (!db.objectStoreNames.contains('page')) db.createObjectStore('page', {keyPath: 'id'});
-        };
+        const r = indexedDB.open(bookDbName(BOOK), 2);
+        r.onupgradeneeded = () => dbUpgrade(r.result);
         r.onblocked = () => setStatus('⚠ ほかのタブのヒカエを閉じてください');
         r.onsuccess = () => { const db = r.result; db.onversionchange = () => { db.close(); setStatus('⚠ 新しいヒカエが開かれました。このタブは閉じてください') }; res(db) };
         r.onerror = () => rej(r.error);
@@ -1958,6 +1981,7 @@ function openPageMenu(id, rect) {
       {icon:'📁', label:'この中に新しいフォルダ', run: () => createFolder(id)},
       {icon:'✎', label:'名前を変更', run: () => startRename(id)},
       {icon:'↪', label:'フォルダへ移動…', run: () => openMoveMenu(id, rect)},
+      ...(p.inbox ? [] : [{icon:'📒', label:'別の帳面へ移す…', run: () => showMenu(rect, moveToBookItems(id))}]),
       {icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs(descendants(id, true))},
       {icon:'🔎', label:'リンクのないページは、ウェブ検索でサムネをつける', run: () => addSearchThumbs(descendants(id, true))},
       ...(p.inbox ? [] : [{icon:'📄', label:'ページに変える（中のページはトグルに）', run: () => folderToPage(id)}]),
@@ -1969,6 +1993,7 @@ function openPageMenu(id, rect) {
   showMenu(rect, [
     {icon: p.fav ? '★' : '☆', label: p.fav ? 'お気に入りから外す' : 'お気に入りに追加', run: () => toggleFav(id)},
     {icon:'↪', label:'フォルダへ移動…', run: () => openMoveMenu(id, rect)},
+    {icon:'📒', label:'別の帳面へ移す…', run: () => showMenu(rect, moveToBookItems(id))},
     {icon:'⧉', label:'複製', run: () => duplicatePage(id)},
     ...(needsThumb(p) ? [{icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs([id])}] : []),
     ...(needsSearch(p) ? [{icon:'🔎', label:'ウェブ検索でサムネをつける', run: () => addSearchThumbs([id])}] : []),
@@ -1981,7 +2006,7 @@ function openPageMenu(id, rect) {
 /* ---------- タグ ----------
    ページの tags に名前の配列で持つ。「ＡＥ」と「ae」は同じタグ（tagKey で比べる）。
    色などは tagMeta[キー] = {name, color}。使われていないタグは自動で消える */
-const TAGMETA_KEY = 'personal-notes-tagmeta';
+const TAGMETA_KEY = 'personal-notes-tagmeta' + BOOK_SUFFIX;
 const TAG_COLORS = [['gray','グレー'],['brown','赤茶'],['ochre','黄土'],['green','緑'],['teal','青緑'],['purple','紫']];
 const TAG_COLOR_IDS = TAG_COLORS.map(c => c[0]);
 const cleanTag = s => String(s || '').normalize('NFKC').replace(/^[#＃]+/, '').replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -3645,6 +3670,7 @@ $('moreBtn').onclick = e => {
     {icon:'☺', label:'アイコンを変更', run: () => openEmoji(e.currentTarget.getBoundingClientRect(), v => setPageProp('icon', v))},
     {icon:'🖼', label:'カバーを変更', run: () => openCoverPop(e.currentTarget.getBoundingClientRect())},
     {icon:'↪', label:'フォルダへ移動…', run: () => openMoveMenu(p.id, e.currentTarget.getBoundingClientRect())},
+    {icon:'📒', label:'別の帳面へ移す…', run: () => showMenu(e.currentTarget.getBoundingClientRect(), moveToBookItems(p.id))},
     {icon:'⧉', label:'複製', run: () => duplicatePage(p.id)},
     ...(needsThumb(p) ? [{icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs([p.id])}] : []),
     ...(needsSearch(p) ? [{icon:'🔎', label:'ウェブ検索でサムネをつける', run: () => addSearchThumbs([p.id])}] : []),
@@ -3696,7 +3722,7 @@ $('exportBtn').onclick = () => {
   pages.forEach((p, i) => parts.push((i ? ',\n' : '\n') + JSON.stringify(p)));
   parts.push('\n]}');
   const blob = new Blob(parts, {type:'application/json'});
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `hikae-backup-${stamp}.json`; a.click();
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `hikae-backup-${BOOK ? bookName().replace(/[\\/:*?"<>|]/g, '_') + '-' : ''}${stamp}.json`; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast('バックアップファイルを保存しました');
 };
@@ -3931,9 +3957,11 @@ function syncShow() {
 async function syncApi(body) {
   const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 330000);
   try {
-    const r = await fetch(sync.url, {method: 'POST', body: JSON.stringify({...body, key: sync.key}), signal: ctl.signal, redirect: 'follow'});
+    const r = await fetch(sync.url, {method: 'POST', body: JSON.stringify({...body, key: sync.key, book: BOOK}), signal: ctl.signal, redirect: 'follow'});
     const j = await r.json().catch(() => null);
     if (!j || !j.ok) throw Error(j && j.error === 'key' ? '合言葉がちがいます' : (j && j.error) || 'ドライブから返事がありません');
+    /* 古い受付係は帳面を知らないので、いつもの帳面のフォルダにまざってしまう。新しくなるまで送らない */
+    if (BOOK && j.v !== 2) throw Error('受付係を新しくしてください（帳面を分けて同期するのに必要です）');
     return j;
   } catch (e) {
     if (e && e.name === 'AbortError') throw Error('ドライブの返事がおそすぎました（少ししたら続きから送ります）');
@@ -4154,7 +4182,7 @@ function syncDisconnect() {
 /* スマホ用の「つなぐリンク」（QR にする） */
 function syncLink() {
   if (!sync || !sync.pagesUrl) return '';
-  const raw = JSON.stringify({u: sync.url, k: sync.key});
+  const raw = JSON.stringify(BOOK ? {u: sync.url, k: sync.key, b: BOOK, n: bookName()} : {u: sync.url, k: sync.key});
   const b64 = btoa(unescape(encodeURIComponent(raw))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   return sync.pagesUrl.replace(/#.*$/, '').replace(/\/?$/, '/') + '#sync=' + b64;
 }
@@ -4257,7 +4285,7 @@ setInterval(() => { if (document.visibilityState === 'visible') syncSoon(0) }, S
   try { document.execCommand('defaultParagraphSeparator', false, 'p') } catch {}
   await store.open();
   await syncLoad();
-  const fromQr = syncFromHash();
+  const fromQr = QR0;
   const shareQ = new URLSearchParams(location.search); const shared = shareQ.has('su') || shareQ.has('sx') || shareQ.has('st');
   let data, fresh = false;
   try {
@@ -4607,10 +4635,98 @@ async function addLinkThumbs(ids) {
   toast([nThumb ? `サムネ ${nThumb} ページ` : '', nTitle ? `タイトル ${nTitle} ページ` : ''].filter(Boolean).join('・') + (nThumb || nTitle ? 'を直しました' : '直せたページはありませんでした') + (ng ? `（${ng} ページは、リンク先が読めないか画像がありませんでした）` : ''), nThumb || nTitle ? undo : null, 12000);
 }
 
+/* ---------- 帳面のメニュー（サイドバーの「ヒカエ」を押す） ---------- */
+function openBookDb(id) {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(bookDbName(id), 2);
+    r.onupgradeneeded = () => dbUpgrade(r.result);
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    r.onblocked = () => rej(Error('その帳面を別のタブで開いています。閉じてからもう一度どうぞ'));
+  });
+}
+function idbDo(db, stores, mode, fn) {
+  return new Promise((res, rej) => {
+    const tx = db.transaction(stores, mode); let out;
+    Promise.resolve(fn(tx)).then(v => out = v);
+    tx.oncomplete = () => res(out); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+  });
+}
+function idbReq(q) { return new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error) }) }
+function renderBookName() { const n = $('bookName'); if (n) { n.textContent = BOOK ? bookName() : ''; n.hidden = !BOOK } document.title = BOOK ? `${bookName()} - ヒカエ` : 'ヒカエ' }
+async function switchBook(id) {
+  if (id === BOOK) return;
+  try { save() } catch {}
+  persist(); await chain.catch(() => {});
+  lsSet(BOOK_KEY, id); location.reload();
+}
+async function newBook() {
+  const name = (prompt('新しい帳面の名前', '') || '').trim(); if (!name) return;
+  const id = 'b' + Date.now().toString(36), a = bookList();
+  a.push({id, name: name.slice(0, 40)}); saveBookList(a);
+  /* ドライブ同期をしているなら、新しい帳面も同じ受付係につなぐ（ドライブには「ヒカエ同期_<id>」フォルダができる） */
+  if (sync) {
+    try { const db = await openBookDb(id); await idbDo(db, 'kv', 'readwrite', tx => tx.objectStore('kv').put({url: sync.url, key: sync.key, pagesUrl: sync.pagesUrl || '', rev: 0, dirty: {}, dels: {}}, 'sync')); db.close() } catch (e) { console.error(e) }
+  }
+  switchBook(id);
+}
+function renameBook() {
+  const a = bookList(), b = a.find(x => x.id === BOOK); if (!b) return;
+  const name = (prompt('帳面の名前', b.name) || '').trim(); if (!name) return;
+  b.name = name.slice(0, 40); saveBookList(a); renderBookName();
+}
+function openBookMenu(btn) {
+  const items = [{header: '帳面'}];
+  bookList().forEach(b => items.push({icon: '📒', label: b.name, on: b.id === BOOK, run: () => switchBook(b.id)}));
+  items.push({sep: true}, {icon: '➕', label: '新しい帳面をつくる…', run: newBook}, {icon: '✏️', label: 'この帳面の名前を変える…', run: renameBook});
+  showMenu(btn.getBoundingClientRect(), items);
+}
+/* ページ・フォルダを（中身ごと）別の帳面へ移す */
+function moveToBookItems(id) {
+  const others = bookList().filter(b => b.id !== BOOK);
+  if (!others.length) return [{icon: '📒', label: '別の帳面へ移す…（先に帳面をつくる）', run: newBook}];
+  return [{header: '別の帳面へ移す'}, ...others.map(b => ({icon: '📒', label: b.name + ' へ移す', run: () => moveToBook(id, b.id)}))];
+}
+async function moveToBook(id, target) {
+  save();
+  const p = byId(id); if (!p) return;
+  if (p.inbox) { toast('ヒカエ箱は移せません（中のページは移せます）'); return }
+  const list = descendants(id).map(byId).filter(Boolean);
+  if (list.some(x => x._lazy)) { toast('まだ本文を読みこんでいないページがあるので、ここでは移せません（PC で移してください）', null, 8000); return }
+  if (!confirm(`「${pageTitle(p)}」${list.length > 1 ? `と中の ${list.length - 1} ページ` : ''}を「${bookName(target)}」の帳面へ移します。\nこの帳面からはなくなります。よろしいですか？`)) return;
+  setStatus('移しています…');
+  const now = Date.now();
+  const copies = list.map(x => { const c = copyPage(x); c.sv = Math.max(now, (c.sv || 0) + 1); for (const k of Object.keys(c)) if (k[0] === '_') delete c[k]; return c });
+  copies[0].parent = null;
+  try {
+    const db = await openBookDb(target);
+    await idbDo(db, ['page', 'kv'], 'readwrite', async tx => {
+      const ps = tx.objectStore('page'), kv = tx.objectStore('kv');
+      copies.forEach(c => ps.put(c));
+      const [order, tm, sy] = await Promise.all([idbReq(kv.get('order')), idbReq(kv.get('tagmeta')), idbReq(kv.get('sync'))]);
+      const ord = Array.isArray(order) ? order.filter(x => !copies.some(c => c.id === x)) : [];
+      kv.put([...ord, ...copies.map(c => c.id)], 'order');
+      kv.put({...JSON.parse(JSON.stringify(tagMeta)), ...(tm || {})}, 'tagmeta');
+      if (sy && sy.url) { sy.dirty = sy.dirty || {}; sy.dels = sy.dels || {}; copies.forEach(c => { sy.dirty[c.id] = 1; delete sy.dels[c.id] }); sy.orderDirty = 1; sy.orderSv = now; sy.tagsDirty = 1; sy.tagsSv = now; kv.put(sy, 'sync') }
+    });
+    db.close();
+  } catch (e) { console.error(e); setStatus('⚠ 移せませんでした'); toast('⚠ 移せませんでした：' + (e.message || e), null, 10000); return }
+  const gone = new Set(list.map(x => x.id));
+  pages = pages.filter(x => !gone.has(x.id));
+  gone.forEach(x => expanded.delete(x));
+  persist(); persistTags();
+  if (folderMode && gone.has(folderMode)) folderMode = null;
+  if (!folderMode && (!selected() || gone.has(current))) { const next = firstAlive(); if (next) openPage(next.id); else createPage() }
+  else if (folderMode) openFolder(folderMode);
+  renderSidebar();
+  toast(`「${bookName(target)}」へ ${list.length} ページ移しました`, {label: 'その帳面を開く', run: () => switchBook(target)}, 8000);
+}
+$('bookBtn').onclick = e => openBookMenu(e.currentTarget);
+renderBookName();
+
 /* 同じノートを2つのタブで開いたら知らせる（あとから保存した方が上書きするため） */
 let twoTabs = false;
 try {
-  const bc = new BroadcastChannel('personal-notes');
+  const bc = new BroadcastChannel('personal-notes' + BOOK_SUFFIX);
   const warn = () => { twoTabs = true; toast('このノートは別のタブでも開いています。片方を閉じてください（書いた内容が上書きされることがあります）', null, 15000) };
   bc.onmessage = e => { if (e.data === 'hello') { bc.postMessage('here'); warn() } else if (e.data === 'here') warn() };
   bc.postMessage('hello');
