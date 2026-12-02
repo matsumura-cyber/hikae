@@ -4674,10 +4674,27 @@ function renameBook() {
   const name = (prompt('帳面の名前', b.name) || '').trim(); if (!name) return;
   b.name = name.slice(0, 40); saveBookList(a); renderBookName();
 }
+/* 帳面を消す（いつもの帳面は消せない）。中のページもこのブラウザから消える */
+async function deleteBook() {
+  if (!BOOK) return;
+  const n = pages.filter(p => !isFolder(p) && !p.trashed).length;
+  if (n && !confirm(`帳面「${bookName()}」を消します。\n中の ${n} ページもこのブラウザから消え、元に戻せません。\n（残したいページは、先に「別の帳面へ移す」かバックアップ保存をしてください）\n\nよろしいですか？`)) return;
+  if (!n && !confirm(`帳面「${bookName()}」を消します。よろしいですか？`)) return;
+  clearTimeout(syncTimer); sync = null;
+  await chain.catch(() => {});
+  const id = BOOK;
+  try { store.db && store.db.close() } catch {}
+  store.db = null; pages = []; current = null; folderMode = null;   // 閉じるときの保存で何も書かないように
+  await new Promise(res => { const r = indexedDB.deleteDatabase(bookDbName(id)); r.onsuccess = r.onerror = r.onblocked = () => res() });
+  saveBookList(bookList().filter(b => b.id !== id));
+  try { localStorage.removeItem(UI_KEY); localStorage.removeItem(LS_KEY); localStorage.removeItem(TAGMETA_KEY) } catch {}
+  lsSet(BOOK_KEY, ''); location.reload();
+}
 function openBookMenu(btn) {
   const items = [{header: '帳面'}];
   bookList().forEach(b => items.push({icon: '📒', label: b.name, on: b.id === BOOK, run: () => switchBook(b.id)}));
   items.push({sep: true}, {icon: '➕', label: '新しい帳面をつくる…', run: newBook}, {icon: '✏️', label: 'この帳面の名前を変える…', run: renameBook});
+  if (BOOK) items.push({sep: true}, {icon: '🗑', label: 'この帳面を消す…', danger: 1, run: deleteBook});
   showMenu(btn.getBoundingClientRect(), items);
 }
 /* ページ・フォルダを（中身ごと）別の帳面へ移す */
@@ -4688,8 +4705,15 @@ function moveToBookItems(id) {
 }
 async function moveToBook(id, target) {
   save();
-  const p = byId(id); if (!p) return;
+  let p = byId(id); if (!p) return;
   if (p.inbox) { toast('ヒカエ箱は移せません（中のページは移せます）'); return }
+  /* 移したあと空になるフォルダ（子ページつきのページは「同じ名前のフォルダ＋ページ」になっている）は、いっしょに移す */
+  for (;;) {
+    const par = p.parent && byId(p.parent);
+    if (!par || !isFolder(par) || par.inbox || pages.some(x => x.parent === par.id && x.id !== p.id && !x.trashed)) break;
+    p = par;
+  }
+  id = p.id;
   const list = descendants(id).map(byId).filter(Boolean);
   if (list.some(x => x._lazy)) { toast('まだ本文を読みこんでいないページがあるので、ここでは移せません（PC で移してください）', null, 8000); return }
   if (!confirm(`「${pageTitle(p)}」${list.length > 1 ? `と中の ${list.length - 1} ページ` : ''}を「${bookName(target)}」の帳面へ移します。\nこの帳面からはなくなります。よろしいですか？`)) return;
