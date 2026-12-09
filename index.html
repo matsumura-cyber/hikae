@@ -4098,7 +4098,7 @@ async function syncPull(partial) {
     pages.sort((a, b) => (pos.has(a.id) ? pos.get(a.id) : 1e9) - (pos.has(b.id) ? pos.get(b.id) : 1e9));
     if (pages.map(p => p.id).join(',') !== before) orderChanged = true;
   }
-  if (r.tags && typeof r.tags === 'object' && !sync.tagsDirty) { tagMeta = r.tags; if (store.db) chain = chain.then(() => store.set('tagmeta', JSON.parse(JSON.stringify(tagMeta)))).catch(() => {}) }
+  if (r.tags && typeof r.tags === 'object' && !sync.tagsDirty) { tagMeta = r.tags; folderMark([], [], true); if (store.db) chain = chain.then(() => store.set('tagmeta', JSON.parse(JSON.stringify(tagMeta)))).catch(() => {}) }
   /* 親がまだ来ていないページは、とりあえずいちばん上に */
   pages.forEach(p => { if (p.parent && !byId(p.parent)) p.parent = null });
   await syncWriteLocal(put, del, orderChanged);
@@ -4375,7 +4375,9 @@ function folderCopy(p) { const c = {}; for (const k in p) if (k[0] !== '_') c[k]
 async function folderBooks() {
   const r = await fRead(fRoot, 'books.json');
   if (r && r.lm === fBooksLm && !lsGet('hikae-books-fdirty')) return;
+  const b0 = JSON.stringify(bookRaw());
   const merged = await mergeBooks(r && Array.isArray(r.j) ? r.j : []);
+  if (JSON.stringify(bookRaw()) !== b0) { try { localStorage.setItem('hikae-books-dirty', '1') } catch {} }   // フォルダから来た変更は受付係へも
   const out = merged.map(b => ({id: b.id, name: b.name, t: +b.t || 0, del: b.del ? 1 : 0}));
   if (!r || JSON.stringify(out) !== JSON.stringify(r.j)) fBooksLm = await fWrite(fRoot, 'books.json', JSON.stringify(out));
   else fBooksLm = r.lm;
@@ -4427,6 +4429,8 @@ async function folderScan(full) {
   let changed = 0;
   try {
     await folderBooks();
+    /* 書きもらし防止：フォルダに書いたときより新しくなっているページは、もう一度書く */
+    pages.forEach(x => { const k = fLm[x.id]; if (k && !x._lazy && (x.sv || 0) > k[1]) fDirty.add(x.id) });
     const {b, p} = await fDir();
     const meta = await fRead(b, 'meta.json');
     if (!full && (!meta || meta.lm === fMetaLm)) return;
@@ -4447,7 +4451,7 @@ async function folderScan(full) {
     }
     /* フォルダにまだないページは書く（はじめに自動でできる、何も書いていない空のページはのぞく） */
     pages.forEach(x => { if (!seen.has(x.id) && !x._lazy && (isFolder(x) || x.title || (x.html && x.html !== '<p><br></p>') || x.cover)) fDirty.add(x.id) });
-    let orderChanged = false;
+    let orderChanged = false, tagsIn = false;
     fApplying = true;
     try {
       const objs = put.map(j => { const c = folderCopy(j); delete c.del; const cur = byId(c.id); if (cur) { Object.keys(cur).forEach(k => delete cur[k]); Object.assign(cur, c); return cur } pages.push(c); return c });
@@ -4459,11 +4463,12 @@ async function folderScan(full) {
           pages.sort((a, c) => (pos.has(a.id) ? pos.get(a.id) : 1e9 + old.get(a.id)) - (pos.has(c.id) ? pos.get(c.id) : 1e9 + old.get(c.id)));
           orderChanged = pages.map(x => x.id).join(',') !== before;
         }
-        if (meta.j.tags && typeof meta.j.tags === 'object') { tagMeta = {...tagMeta, ...meta.j.tags}; if (store.db) chain = chain.then(() => store.set('tagmeta', JSON.parse(JSON.stringify(tagMeta)))).catch(() => {}) }
+        if (meta.j.tags && typeof meta.j.tags === 'object' && JSON.stringify({...tagMeta, ...meta.j.tags}) !== JSON.stringify(tagMeta)) { tagsIn = true; tagMeta = {...tagMeta, ...meta.j.tags}; if (store.db) chain = chain.then(() => store.set('tagmeta', JSON.parse(JSON.stringify(tagMeta)))).catch(() => {}) }
       }
       pages.forEach(x => { if (x.parent && !byId(x.parent)) x.parent = null });
       changed = objs.length + del.length + (orderChanged ? 1 : 0);
-      if (changed) await syncWriteLocal(objs, del, orderChanged);
+      if (changed) { await syncWriteLocal(objs, del, orderChanged); syncMark(objs, del, orderChanged) }   // フォルダから来た分は受付係（スマホ）へも送る
+      if (tagsIn) syncMarkTags();
     } finally { fApplying = false }
     if (meta) fMetaLm = meta.lm;
     fErr = '';
@@ -4949,8 +4954,9 @@ async function syncBooks() {
     const r = await syncApi({op: 'books', books: bookRaw()});
     booksAt = Date.now();
     if (!Array.isArray(r.books)) return;
+    const b0 = JSON.stringify(bookRaw());
     await mergeBooks(r.books);
-    try { localStorage.removeItem('hikae-books-dirty') } catch {}
+    try { localStorage.removeItem('hikae-books-dirty'); if (JSON.stringify(bookRaw()) !== b0) localStorage.setItem('hikae-books-fdirty', '1') } catch {}   // 受付係から来た変更はフォルダへも
   } catch (e) { console.warn('帳面の一覧をそろえられませんでした', e) }
   finally { booksBusy = false }
 }
