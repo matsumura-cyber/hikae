@@ -696,7 +696,8 @@ body.has-bsel #editor{caret-color:transparent}
 .sy-btn.quiet{box-shadow:none;color:var(--muted)}
 .sy-msg{font-size:12px;color:var(--danger);min-height:1em}
 .sy-qr svg{display:block;background:#fff;border-radius:8px;margin:8px 0}
-#syncBtn.warn{color:var(--danger)}
+#syncBtn.warn,#folderBtn.warn{color:var(--danger)}
+#folderBtn.ask{color:var(--accent);font-weight:600}
 .sync-wait{color:var(--faint)}
 .modal-box{width:min(640px,92vw);background:var(--pop);border-radius:16px;box-shadow:var(--shadow);overflow:hidden}
 #searchInput{width:100%;border:0;outline:0;padding:16px 24px;font-size:17px;background:transparent;border-bottom:1px solid var(--line)}
@@ -774,6 +775,7 @@ body.has-bsel #editor{caret-color:transparent}
     <div class="sidefoot">
       <button class="sidebtn" id="trashBtn"><span class="ic">🗑</span>ゴミ箱</button>
       <button class="sidebtn" id="themeBtn"><span class="ic">◐</span>テーマ：<span id="themeLabel">自動</span></button>
+      <button class="sidebtn" id="folderBtn" hidden><span class="ic">📁</span><span id="folderLabel">フォルダに保存</span></button>
       <button class="sidebtn" id="syncBtn"><span class="ic">☁</span><span id="syncLabel">ドライブ同期</span></button>
       <button class="sidebtn" id="exportBtn"><span class="ic">⇩</span>バックアップ保存</button>
       <label class="sidebtn"><span class="ic">⇧</span>バックアップ読込<input id="importFile" type="file" accept="application/json,.json,.jsonl" hidden></label>
@@ -893,7 +895,7 @@ const editor = $('editor'), titleEl = $('title');
 const BOOKS_KEY = 'hikae-books', BOOK_KEY = 'hikae-book';
 function bookRaw() { let a; try { a = JSON.parse(localStorage.getItem(BOOKS_KEY) || '[]') } catch { a = [] } if (!Array.isArray(a)) a = []; if (!a.some(b => b.id === '')) a.unshift({id: '', name: 'いつもの帳面', t: 0}); return a }
 function bookList() { return bookRaw().filter(b => !b.del) }
-function saveBookList(a, changed = true) { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(a)); if (changed) localStorage.setItem('hikae-books-dirty', '1') } catch {} }
+function saveBookList(a, changed = true) { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(a)); if (changed) { localStorage.setItem('hikae-books-dirty', '1'); localStorage.setItem('hikae-books-fdirty', '1') } } catch {} }
 function bookDbName(id) { return id ? 'personal-notes__' + id : 'personal-notes' }
 const QR0 = syncFromHash();   // スマホを QR でつなぐとき、どの帳面かも入っている
 let BOOK = (() => {
@@ -1053,6 +1055,7 @@ function persist() {
   const del = [...savedPages.keys()].filter(id => !ids.has(id)); del.forEach(id => savedPages.delete(id));
   const ord = pages.map(p => p.id), oj = ord.join(','), order = oj !== savedOrder ? ord : null; savedOrder = oj;
   syncMark(put, del, !!order);
+  folderMark(put.map(c => c.id), del, !!order);
   if (!put.length && !del.length && !order) { setStatus('保存済み'); return }
   chain = chain.then(() => store.writePages(put, del, order)).then(() => setStatus('保存済み')).catch(fail);
 }
@@ -2062,7 +2065,7 @@ function persistTags() {
   const snap = JSON.parse(JSON.stringify(tagMeta));
   if (store.db) chain = chain.then(() => store.set('tagmeta', snap)).catch(e => console.error(e));
   else lsSet(TAGMETA_KEY, JSON.stringify(snap));
-  syncMarkTags();
+  syncMarkTags(); folderMark([], [], true);
 }
 function afterTagsChanged() {
   persist(); persistTags(); renderSidebar();
@@ -4012,6 +4015,7 @@ async function makeTh(p) {
 }
 /* ドライブから来たものを書く（persist を通さないので「送るもの」には入らない） */
 function syncWriteLocal(put, del, orderChanged) {
+  if (!fApplying) folderMark(put.map(p => p.id), del, orderChanged);
   put.forEach(p => savedPages.set(p.id, copyPage(p)));
   del.forEach(id => savedPages.delete(id));
   const ord = pages.map(p => p.id);
@@ -4316,6 +4320,215 @@ async function shrinkImage(src) {
     return cv.toDataURL('image/jpeg', .82);
   } catch { return '' }
 }
+/* ---------- フォルダに保存（Googleドライブのフォルダなどに、ページを1つずつファイルで置く） ----------
+   別の PC でも同じフォルダをえらべば、同じ中身になる（新しく直したほうが残る）。受付係はいらない。
+   えらんだフォルダ/
+     books.json          … 帳面の一覧
+     <帳面>/meta.json    … 並び順・タグの色（書くたびに新しくなる＝ほかの PC への「変わったよ」の目印）
+     <帳面>/p/<id>.json  … ページ1つ（消したページは {id, del:1, sv}）
+   いつもの帳面のフォルダ名は main、ほかは帳面の id */
+const FOLDER_OK = typeof window.showDirectoryPicker === 'function' && SYNC_FULL;
+let fRoot = null, fRootId = '', fState = 'off', fErr = '', fProg = '', fBusy = false, fAgain = false, fApplying = false;
+let fLm = {}, fMetaLm = 0, fMetaDirty = false, fTimer = 0, fSaveT = 0, fBooksLm = 0, fLast = 0;
+const fDirty = new Set();
+function fhDb() { return new Promise((res, rej) => { const r = indexedDB.open('hikae-folder', 1); r.onupgradeneeded = () => r.result.createObjectStore('h'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error) }) }
+async function fhGet() { try { const db = await fhDb(); const v = await idbDo(db, 'h', 'readonly', async tx => await idbReq(tx.objectStore('h').get('root'))); db.close(); return v } catch { return null } }
+async function fhSet(v) { const db = await fhDb(); await idbDo(db, 'h', 'readwrite', tx => { v ? tx.objectStore('h').put(v, 'root') : tx.objectStore('h').delete('root') }); db.close() }
+function fSaveState() {
+  clearTimeout(fSaveT);
+  fSaveT = setTimeout(() => { if (store.db && fRoot) store.set('folder', {root: fRootId, lm: fLm, metaLm: fMetaLm, dirty: [...fDirty], meta: fMetaDirty}).catch(() => {}) }, 800);
+}
+function folderMark(ids, dels, meta) {
+  if (!fRoot) return;
+  ids.forEach(id => fDirty.add(id)); dels.forEach(id => fDirty.add(id)); if (meta) fMetaDirty = true;
+  if (!ids.length && !dels.length && !meta) return;
+  fSaveState(); folderSoon(2000);
+}
+function folderSoon(ms) { if (fState !== 'ok') { folderShow(); return } clearTimeout(fTimer); fTimer = setTimeout(folderFlush, ms) }
+function folderShow() {
+  const b = $('folderBtn'); if (!b) return;
+  b.hidden = !FOLDER_OK;
+  const n = fDirty.size;
+  $('folderLabel').textContent = !fRoot ? 'フォルダに保存'
+    : fState === 'need' ? 'フォルダ：押してつなぐ'
+    : fErr ? 'フォルダ：⚠ 書けません'
+    : fBusy ? (fProg || 'フォルダ：読み書き中…')
+    : n ? `フォルダ：のこり ${n}` : 'フォルダ：保存済み';
+  b.classList.toggle('ask', !!fRoot && fState === 'need');
+  b.classList.toggle('warn', !!fRoot && !!fErr);
+  b.title = fRoot ? `保存先のフォルダ：${fRoot.name}${fErr ? '\n⚠ ' + fErr : ''}${fLast ? '\n最後に書いた時刻：' + fmtFull(fLast) : ''}` : 'ノートを Googleドライブのフォルダなどに保存して、ほかの PC とそろえる';
+}
+async function fDir() {
+  const b = await fRoot.getDirectoryHandle(BOOK || 'main', {create: true});
+  return {b, p: await b.getDirectoryHandle('p', {create: true})};
+}
+async function fWrite(dir, name, text) {
+  const fh = await dir.getFileHandle(name, {create: true}), w = await fh.createWritable();
+  await w.write(text); await w.close();
+  return (await fh.getFile()).lastModified;
+}
+async function fRead(dir, name) {
+  try { const f = await (await dir.getFileHandle(name)).getFile(); return {lm: f.lastModified, j: JSON.parse(await f.text())} } catch { return null }
+}
+function folderCopy(p) { const c = {}; for (const k in p) if (k[0] !== '_') c[k] = p[k]; return c }
+/* 帳面の一覧（books.json）をそろえる */
+async function folderBooks() {
+  const r = await fRead(fRoot, 'books.json');
+  if (r && r.lm === fBooksLm && !lsGet('hikae-books-fdirty')) return;
+  const merged = await mergeBooks(r && Array.isArray(r.j) ? r.j : []);
+  const out = merged.map(b => ({id: b.id, name: b.name, t: +b.t || 0, del: b.del ? 1 : 0}));
+  if (!r || JSON.stringify(out) !== JSON.stringify(r.j)) fBooksLm = await fWrite(fRoot, 'books.json', JSON.stringify(out));
+  else fBooksLm = r.lm;
+  try { localStorage.removeItem('hikae-books-fdirty') } catch {}
+}
+/* 書く（この PC で変わったページ → フォルダ） */
+async function folderFlush() {
+  if (fState !== 'ok' || twoTabs) return;
+  if (fBusy) { fAgain = true; return }
+  if (!fDirty.size && !fMetaDirty) return;
+  fBusy = true; fAgain = false; folderShow();
+  let conf = 0;
+  try {
+    const {b, p} = await fDir();
+    const ids = [...fDirty]; let n = 0;
+    for (const id of ids) {
+      if (!/^[\w-]{1,80}$/.test(id)) { fDirty.delete(id); continue }
+      const pg = byId(id);
+      if (pg && pg._lazy) { fDirty.delete(id); continue }
+      /* 前に読んだ（書いた）あとに、ほかの PC がこのページを書きかえていたら、その版も残す */
+      const k = fLm[id];
+      if (k && pg) {
+        try {
+          const f = await (await p.getFileHandle(id + '.json')).getFile();
+          if (f.lastModified !== k[0]) { const j = JSON.parse(await f.text()); if (j && !j.del && (j.sv || 0) !== k[1] && (j.title !== pg.title || j.html !== pg.html)) { const now = Date.now(), cp = {...folderCopy(j), id: uid(), title: (j.title || '無題') + '（ぶつかった版）', created: now, updated: now}; delete cp.clipId; pages.splice(pages.indexOf(pg) + 1, 0, cp); conf++ } }
+        } catch {}
+      }
+      const obj = pg ? folderCopy(pg) : {id, del: 1, sv: Date.now()};
+      fLm[id] = [await fWrite(p, id + '.json', JSON.stringify(obj)), obj.sv || 0];
+      fDirty.delete(id);
+      if (++n % 20 === 0) { fProg = `フォルダ：書いています ${n} / ${ids.length}`; folderShow(); fSaveState() }
+    }
+    fMetaLm = await fWrite(b, 'meta.json', JSON.stringify({order: pages.map(x => x.id), tags: tagMeta, t: Date.now()}));
+    fMetaDirty = false; fErr = ''; fLast = Date.now();
+  } catch (e) {
+    console.error(e);
+    if (e && e.name === 'NotAllowedError') { fState = 'need'; fErr = '' } else fErr = String(e && e.message || e);
+  } finally {
+    fBusy = false; fProg = ''; fSaveState(); folderShow();
+    if (conf) { persist(); renderSidebar(); toast(`ほかの PC で同じページが直されていたので、${conf} ページを「（ぶつかった版）」として残しました`, null, 12000) }
+    if ((fAgain || fDirty.size) && !fErr && fState === 'ok') folderSoon(1000);
+  }
+}
+/* 読む（フォルダ → この PC）。full でなければ、meta.json が変わったときだけ全部のファイルを見る */
+async function folderScan(full) {
+  if (fState !== 'ok' || twoTabs) return;
+  if (fBusy) { fAgain = true; return }
+  fBusy = true; folderShow();
+  let changed = 0;
+  try {
+    await folderBooks();
+    const {b, p} = await fDir();
+    const meta = await fRead(b, 'meta.json');
+    if (!full && (!meta || meta.lm === fMetaLm)) return;
+    const put = [], del = [], seen = new Set(); let i = 0;
+    for await (const [name, h] of p.entries()) {
+      if (h.kind !== 'file' || !name.endsWith('.json')) continue;
+      const id = name.slice(0, -5); seen.add(id);
+      const f = await h.getFile(), k = fLm[id];
+      if (k && k[0] === f.lastModified) continue;
+      let j; try { j = JSON.parse(await f.text()) } catch { continue }
+      if (!j || j.id !== id) continue;
+      fLm[id] = [f.lastModified, j.sv || 0];
+      const cur = byId(id);
+      if (j.del) { if (cur && (cur.sv || 0) <= (j.sv || 0)) del.push(id); else if (cur) fDirty.add(id); continue }
+      if (!cur || (j.sv || 0) > (cur.sv || 0)) put.push(j);
+      else if ((cur.sv || 0) > (j.sv || 0)) fDirty.add(id);
+      if (++i % 50 === 0) { fProg = `フォルダ：読んでいます ${i}`; folderShow() }
+    }
+    /* フォルダにまだないページは書く（はじめに自動でできる、何も書いていない空のページはのぞく） */
+    pages.forEach(x => { if (!seen.has(x.id) && !x._lazy && (isFolder(x) || x.title || (x.html && x.html !== '<p><br></p>') || x.cover)) fDirty.add(x.id) });
+    let orderChanged = false;
+    fApplying = true;
+    try {
+      const objs = put.map(j => { const c = folderCopy(j); delete c.del; const cur = byId(c.id); if (cur) { Object.keys(cur).forEach(k => delete cur[k]); Object.assign(cur, c); return cur } pages.push(c); return c });
+      if (del.length) { const ds = new Set(del); pages = pages.filter(x => !ds.has(x.id)) }
+      if (meta && meta.lm !== fMetaLm && meta.j) {
+        if (Array.isArray(meta.j.order) && !fMetaDirty) {   // この PC で並べかえて、まだ書いていないときは、こちらの並びのまま
+          const pos = new Map(meta.j.order.map((id, n) => [id, n])), old = new Map(pages.map((x, n) => [x.id, n]));
+          const before = pages.map(x => x.id).join(',');
+          pages.sort((a, c) => (pos.has(a.id) ? pos.get(a.id) : 1e9 + old.get(a.id)) - (pos.has(c.id) ? pos.get(c.id) : 1e9 + old.get(c.id)));
+          orderChanged = pages.map(x => x.id).join(',') !== before;
+        }
+        if (meta.j.tags && typeof meta.j.tags === 'object') { tagMeta = {...tagMeta, ...meta.j.tags}; if (store.db) chain = chain.then(() => store.set('tagmeta', JSON.parse(JSON.stringify(tagMeta)))).catch(() => {}) }
+      }
+      pages.forEach(x => { if (x.parent && !byId(x.parent)) x.parent = null });
+      changed = objs.length + del.length + (orderChanged ? 1 : 0);
+      if (changed) await syncWriteLocal(objs, del, orderChanged);
+    } finally { fApplying = false }
+    if (meta) fMetaLm = meta.lm;
+    fErr = '';
+  } catch (e) {
+    console.error(e);
+    if (e && e.name === 'NotAllowedError') { fState = 'need'; fErr = '' } else fErr = String(e && e.message || e);
+  } finally {
+    fBusy = false; fProg = ''; fSaveState(); folderShow();
+    if (changed) { renderSidebar(); if (folderMode || tagMode || galleryMode) renderPage(); else if (selected() && document.activeElement !== editor && document.activeElement !== titleEl) renderPage(); else if (!selected()) { const f = firstAlive(); if (f) openPage(f.id) } }
+    if ((fAgain || fDirty.size || fMetaDirty) && !fErr && fState === 'ok') folderSoon(500);
+  }
+}
+async function folderStart() {
+  if (!FOLDER_OK) return;
+  const rec = await fhGet();
+  if (!rec || !rec.h) { folderShow(); return }
+  fRoot = rec.h; fRootId = rec.id || '';
+  const st = store.db ? await store.get('folder').catch(() => null) : null;
+  if (st && st.root === fRootId) { fLm = st.lm || {}; fMetaLm = st.metaLm || 0; (st.dirty || []).forEach(id => fDirty.add(id)); fMetaDirty = !!st.meta }
+  else { fLm = {}; fMetaLm = 0 }   // この帳面で、このフォルダははじめて → 全部見る
+  let perm = 'prompt'; try { perm = await fRoot.queryPermission({mode: 'readwrite'}) } catch {}
+  fState = perm === 'granted' ? 'ok' : 'need'; folderShow();
+  if (fState === 'ok') folderScan(true);
+  else toast('「📁 フォルダ：押してつなぐ」を押すと、フォルダの最新の中身を読みこみます', {label: 'つなぐ', run: folderAsk}, 15000);
+}
+async function folderAsk() {
+  try { if (await fRoot.requestPermission({mode: 'readwrite'}) !== 'granted') return } catch { return }
+  fState = 'ok'; fErr = ''; folderShow(); folderScan(true);
+}
+async function folderPick() {
+  let h;
+  try { h = await window.showDirectoryPicker({id: 'hikae-data', mode: 'readwrite'}) } catch { return }
+  let hasData = false, other = 0;
+  try { for await (const [name] of h.entries()) { if (name === 'books.json' || name === 'main') hasData = true; else if (!/^b[\w-]+$/.test(name) && !/^desktop\.ini$/i.test(name)) other++ } } catch {}
+  if (!hasData && other && !confirm(`「${h.name}」にはほかのファイルが入っています。\nヒカエのデータは、ヒカエ専用の空のフォルダに入れるのがおすすめです。\nこのフォルダを使いますか？`)) return;
+  fRoot = h; fRootId = 'r' + Date.now().toString(36); fLm = {}; fMetaLm = 0; fBooksLm = 0;
+  await fhSet({h, id: fRootId});
+  fState = 'ok'; fErr = ''; folderShow();
+  toast(hasData ? `「${h.name}」の中身を読みこんで、この PC の分とあわせます` : `「${h.name}」にノートを書きこみます（はじめは時間がかかります）`, null, 8000);
+  folderScan(true);
+}
+async function folderStop() {
+  if (!confirm('フォルダへの保存をやめます（フォルダの中のファイルも、この PC のノートも消えません）。よろしいですか？')) return;
+  await fhSet(null).catch(() => {});
+  fRoot = null; fState = 'off'; fErr = ''; fDirty.clear(); fMetaDirty = false; fLm = {};
+  if (store.db) store.set('folder', null).catch(() => {});
+  folderShow();
+}
+$('folderBtn').onclick = e => {
+  if (!fRoot) {
+    if (confirm('ノートを、えらんだフォルダに1ページずつファイルで保存します。\nGoogleドライブ（パソコン版）のフォルダをえらぶと、ほかの PC でも同じフォルダをえらぶだけで最新の中身になります。\n\n新しく空のフォルダを作って（例：マイドライブ/ヒカエデータ）、それをえらんでください。')) folderPick();
+    return;
+  }
+  if (fState === 'need') { folderAsk(); return }
+  showMenu(e.currentTarget.getBoundingClientRect(), [
+    {header: `保存先：${fRoot.name}`},
+    {icon: '↻', label: '今すぐフォルダから読み直す', run: () => { fErr = ''; folderScan(true) }},
+    {icon: '📁', label: '別のフォルダにする…', run: folderPick},
+    {sep: true},
+    {icon: '✕', label: 'フォルダへの保存をやめる', run: folderStop}
+  ]);
+};
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && fState === 'ok') folderScan(false) });
+setInterval(() => { if (document.visibilityState === 'visible' && fState === 'ok' && !fBusy) folderScan(false) }, 20000);
+
 /* スマホ版（https で開いたとき）：ホーム画面に置けるようにする */
 if (location.protocol === 'https:') {
   const ln = document.createElement('link'); ln.rel = 'manifest'; ln.href = 'manifest.webmanifest'; document.head.append(ln);
@@ -4373,6 +4586,7 @@ setInterval(() => { if (document.visibilityState === 'visible') syncSoon(0) }, S
     store.set('cleanedSearchLink', 1).catch(() => {});
   }
   syncShow();
+  folderStart();
   if (fromQr) {
     try { await syncConnect(fromQr.u, fromQr.k); toast('ドライブとつながりました。ノートを読みこんでいます…', null, 8000) }
     catch (e) { toast('⚠ ドライブにつなげませんでした：' + (e.message || e), null, 12000) }
@@ -4735,11 +4949,19 @@ async function syncBooks() {
     const r = await syncApi({op: 'books', books: bookRaw()});
     booksAt = Date.now();
     if (!Array.isArray(r.books)) return;
-    const local = bookRaw(), had = new Map(local.map(b => [b.id, b]));
-    const merged = r.books.filter(b => b && typeof b.id === 'string' && /^[\w-]{0,40}$/.test(b.id));
-    local.forEach(b => { if (!merged.some(x => x.id === b.id)) merged.push(b) });   // 送ったあとに作った分
-    saveBookList(merged, false);
+    await mergeBooks(r.books);
     try { localStorage.removeItem('hikae-books-dirty') } catch {}
+  } catch (e) { console.warn('帳面の一覧をそろえられませんでした', e) }
+  finally { booksBusy = false }
+}
+/* ドライブ（受付係かフォルダ）の帳面の一覧と、この端末の一覧をあわせる。帳面ごとに t が新しいほうを残す */
+async function mergeBooks(remote) {
+  {
+    const local = bookRaw(), had = new Map(local.map(b => [b.id, b]));
+    const merged = [];
+    remote.forEach(b => { if (!b || typeof b.id !== 'string' || !/^[\w-]{0,40}$/.test(b.id)) return; const o = had.get(b.id); merged.push(o && (+o.t || 0) > (+b.t || 0) ? o : {id: b.id, name: String(b.name || '').slice(0, 40), t: +b.t || 0, del: b.del && b.id ? 1 : 0}) });
+    local.forEach(b => { if (!merged.some(x => x.id === b.id)) merged.push(b) });   // この端末にしかない分
+    saveBookList(merged, false);
     for (const b of merged) {
       const o = had.get(b.id);
       if (!b.del && (!o || o.del)) await bookConnect(b.id);   // ほかの端末で作った帳面
@@ -4749,8 +4971,8 @@ async function syncBooks() {
     renderBookName();
     const me = merged.find(b => b.id === BOOK);
     if (BOOK && me && me.del) { toast('この帳面はほかの端末で消されました。いつもの帳面にもどります', null, 6000); setTimeout(() => { lsSet(BOOK_KEY, ''); location.reload() }, 2500) }
-  } catch (e) { console.warn('帳面の一覧をそろえられませんでした', e) }
-  finally { booksBusy = false }
+    return merged;
+  }
 }
 /* 帳面を消す（いつもの帳面は消せない）。中のページもこのブラウザから消える */
 async function deleteBook() {
