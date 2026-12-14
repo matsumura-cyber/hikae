@@ -1945,7 +1945,12 @@ function hasToggles(p) { return !!p && !isFolder(p) && /<details[\s>]/i.test(p.h
 function pageToFolder(id) {
   save();
   const p = byId(id); if (!p || isFolder(p)) return;
-  if (p._lazy) { toast('このページはまだ読みこみ中です。少し待ってからもう一度どうぞ'); return }
+  if (p._lazy) {   // スマホ：本文をまだ受け取っていないページは、受け取ってから変える
+    if (!sync) { toast('このページはまだ読みこみ中です。少し待ってからもう一度どうぞ'); return }
+    toast('ページを読みこんでいます…');
+    syncFetchBodies([id]).then(() => { const q = byId(id); if (q && !q._lazy) pageToFolder(id); else toast('ページを読みこめませんでした。通信を確かめてもう一度どうぞ') }).catch(() => toast('ページを読みこめませんでした。通信を確かめてもう一度どうぞ'));
+    return;
+  }
   const d = document.createElement('div'); d.innerHTML = p.html || '';
   const kids = [], rest = [];
   [...d.children].forEach(el => {
@@ -1954,7 +1959,6 @@ function pageToFolder(id) {
     const html = body ? body.innerHTML : [...el.children].filter(c => c !== sm).map(c => c.outerHTML).join('');
     kids.push({title: (sm ? sm.textContent : '').replace(/\s+/g, ' ').trim(), html: html.trim() || '<p><br></p>'});
   });
-  if (!kids.length) { toast('このページには、ページにできるトグルがありません'); return }
   const old = copyPage(p), now = Date.now(), made = [];
   if (rest.length || p.cover) made.push({id: uid(), parent: p.id, title: pageTitle(p), html: rest.join('') || '<p><br></p>', ...(p.cover ? {cover: p.cover} : {}), created: p.created || now, updated: now});
   kids.forEach(k => made.push({id: uid(), parent: p.id, title: k.title, html: k.html, created: now, updated: now}));
@@ -1962,7 +1966,7 @@ function pageToFolder(id) {
   delete p.html; delete p.cover; delete p.wide;
   pages.splice(pages.indexOf(p) + 1, 0, ...made);
   expanded.add(p.id); persist(); saveUi(); openFolder(p.id);
-  toast(`フォルダに変えて、トグル ${kids.length} 個をページにしました`, {label:'元に戻す', run: () => {
+  toast(kids.length ? `フォルダに変えて、トグル ${kids.length} 個をページにしました` : (made.length ? 'フォルダに変えました（今までの本文は、同じ名前のページとして中に入っています）' : 'フォルダに変えました'), {label:'元に戻す', run: () => {
     const ids = new Set(made.map(m => m.id));
     for (let i = pages.length - 1; i >= 0; i--) if (ids.has(pages[i].id)) pages.splice(i, 1);
     const q = byId(id); if (!q) return;
@@ -2017,7 +2021,7 @@ function openPageMenu(id, rect) {
     {icon:'⧉', label:'複製', run: () => duplicatePage(id)},
     ...(needsThumb(p) ? [{icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs([id])}] : []),
     ...(needsSearch(p) ? [{icon:'🔎', label:'ウェブ検索でサムネをつける', run: () => addSearchThumbs([id])}] : []),
-    ...(hasToggles(p) ? [{icon:'📂', label:'フォルダに変える（トグルはページに）', run: () => pageToFolder(id)}] : []),
+    ...(p && !isFolder(p) ? [{icon:'📂', label: hasToggles(p) ? 'フォルダに変える（トグルはページに）' : 'フォルダに変える', run: () => pageToFolder(id)}] : []),
     {sep:1},
     {icon:'🗑', label:'ゴミ箱に移動', danger:1, run: () => trashPage(id)}
   ]);
@@ -2968,11 +2972,44 @@ function copyClean(src, dst, paste) {
     copyClean(n, e, paste);
   }
 }
+/* 貼り付け・キーボードから来た画像を取り出す（files が空でも items に入っていることがある：Android など） */
+function clipImages(dt) {
+  if (!dt) return [];
+  const out = [...(dt.files || [])].filter(isImageFile);
+  if (!out.length) [...(dt.items || [])].forEach(it => { if (it.kind === 'file' && /^image\//.test(it.type)) { const f = it.getAsFile(); if (f) out.push(f) } });
+  return out;
+}
+/* クリップボードの画像を直接読む（貼り付けの中身が空だったとき。スマホのクリップボードの画像など） */
+async function readClipboardImages() {
+  try {
+    if (!navigator.clipboard?.read) return [];
+    const out = [];
+    for (const it of await navigator.clipboard.read()) {
+      const t = it.types.find(x => /^image\//.test(x));
+      if (t) { const b = await it.getType(t); out.push(new File([b], 'image.' + (t.split('/')[1] || 'png'), {type: t})) }
+    }
+    return out;
+  } catch { return [] }
+}
+/* Android のキーボード（Gboard のクリップボード・ステッカーなど）の画像は beforeinput で来る */
+editor.addEventListener('beforeinput', e => {
+  if (!editor.isContentEditable || !e.dataTransfer || !/^insert(FromPaste|ReplacementText|FromDrop)$/.test(e.inputType)) return;
+  if (e.inputType === 'insertFromDrop') return;
+  const files = clipImages(e.dataTransfer);
+  if (files.length) { e.preventDefault(); insertImages(files, blockOf(sel().anchorNode) || lastBlock) }
+});
 editor.addEventListener('paste', e => {
   if (!editor.isContentEditable) return;
-  const files = [...e.clipboardData.files].filter(f => f.type.startsWith('image/'));
-  if (files.length) { e.preventDefault(); insertImages(files, blockOf(sel().anchorNode)); return }
+  const files = clipImages(e.clipboardData);
+  if (files.length) { e.preventDefault(); insertImages(files, blockOf(sel().anchorNode) || lastBlock); return }
   const text = e.clipboardData.getData('text/plain'), html = e.clipboardData.getData('text/html');
+  if (!text && !/<img/i.test(html || '') && !(html || '').replace(/<[^>]*>/g, '').trim()) {
+    /* 中身が読めなかった：クリップボードの画像を直接読んでみる */
+    e.preventDefault();
+    const ref = blockOf(sel().anchorNode) || lastBlock;
+    readClipboardImages().then(fs => { if (fs.length) insertImages(fs, ref); else toast('画像を貼れませんでした。「/」→「画像」から写真をえらんでください', null, 6000) });
+    return;
+  }
   const s = sel(), b = blockOf(s.anchorNode);
   const el = s.anchorNode?.nodeType === 1 ? s.anchorNode : s.anchorNode?.parentElement;
   e.preventDefault();
@@ -3694,7 +3731,7 @@ $('moreBtn').onclick = e => {
     {icon:'⧉', label:'複製', run: () => duplicatePage(p.id)},
     ...(needsThumb(p) ? [{icon:'🖼', label:'リンク先からタイトル・サムネをつける', run: () => addLinkThumbs([p.id])}] : []),
     ...(needsSearch(p) ? [{icon:'🔎', label:'ウェブ検索でサムネをつける', run: () => addSearchThumbs([p.id])}] : []),
-    ...(hasToggles(p) ? [{icon:'📂', label:'フォルダに変える（トグルはページに）', run: () => pageToFolder(p.id)}] : []),
+    ...(p && !isFolder(p) ? [{icon:'📂', label: hasToggles(p) ? 'フォルダに変える（トグルはページに）' : 'フォルダに変える', run: () => pageToFolder(p.id)}] : []),
     {sep:1},
     {icon:'🗑', label:'ゴミ箱に移動', danger:1, run: () => trashPage(p.id)}
   ]);
