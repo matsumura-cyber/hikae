@@ -640,6 +640,7 @@ body:not(.side-collapsed) #bulkBar{left:calc(50% + var(--sidew,256px) / 2)}
 #inlineBar button.on{color:var(--accent);background:var(--accent-soft)}
 #inlineBar .bsep{width:1px;background:var(--line);margin:6px 2px}
 #blockBar{display:flex;align-items:center;gap:2px;padding:4px;overflow:visible;max-height:none;border-radius:var(--r)}
+@media (max-width:700px){#blockBar,#inlineBar{max-width:calc(100vw - 16px);overflow-x:auto;scrollbar-width:none}#blockBar>*,#inlineBar>*{flex:none}}
 #blockBar button{min-width:32px;height:32px;padding:0 8px;border-radius:var(--r-sm);font-size:14px;color:var(--text);white-space:nowrap}
 #blockBar button:hover{background:var(--hover)}
 #blockBar button.danger:hover{color:var(--danger,#d44c47);background:var(--danger-soft,rgba(212,76,71,.12))}
@@ -839,10 +840,13 @@ body.has-bsel #editor{caret-color:transparent}
   <button data-act="link" title="リンク">🔗</button>
   <span class="bsep"></span>
   <button data-act="color" title="文字の色・背景色">A <small>▾</small></button>
+  <span class="bsep"></span>
+  <button data-act="toggle" title="この行をトグルにする（行の中の改行の2行目からは中身に）">▸ トグルに</button>
 </div>
 <div id="blockBar" class="pop" hidden>
   <span class="bcount" id="bCount"></span>
   <button data-bact="type" title="ブロックの種類を変える">種類 <small>▾</small></button>
+  <button data-bact="toggle" title="1つのトグルにまとめる（1行目が▶の行、のこりが中身）">▸ トグルに</button>
   <button data-bact="bold" title="太字 (Ctrl+B)"><b>B</b></button>
   <button data-bact="color" title="文字の色・背景色">A <small>▾</small></button>
   <span class="bsep"></span>
@@ -3137,6 +3141,7 @@ $('inlineBar').addEventListener('click', e => {
   const act = b.dataset.act;
   if (act === 'color') { openColorPop(b); return }
   if (act === 'code') { wrapCode(); return }
+  if (act === 'toggle') { restoreRange(); const l = selectedBlocks(); $('inlineBar').hidden = true; wrapToggle(l); return }
   if (act === 'link') {
     const r = savedRange; let url = prompt('リンク先のURLを入力してください（例：https://example.com）'); savedRange = r;
     if (!url) return; url = url.trim();
@@ -3296,7 +3301,9 @@ function openBlockMenu(rect) {
   const conv = list.filter(canConvert);
   if (conv.length) {
     items.push({header: many ? `${list.length} 個のブロックの種類を変える` : 'ブロックの種類を変える'});
-    KINDS.forEach(([k, i, l]) => items.push({icon: i, label: l, on: conv.every(x => kindOf(x) === k), run: () => {
+    if (many) items.push({icon:'▸', label:'1つのトグルにまとめる', run: () => wrapToggle(list)});
+    KINDS.forEach(([k, i, l]) => items.push({icon: i, label: many && k === 'toggle' ? 'トグル（1つずつ）' : l, on: conv.every(x => kindOf(x) === k), run: () => {
+      if (k === 'toggle' && !many && kindOf(list[0]) !== 'toggle') { wrapToggle(list); return }
       const out = convertMany(list, k);
       if (many || bsel.length) setBlockSel(out); else { placeCaret(editTarget(out[0])); showHandle(out[0]) }
     }}));
@@ -3434,6 +3441,44 @@ function delMany(list) {
     afterStructure();
   }});
 }
+/* 書いた文をトグルにする：1行目（1つ目のブロック）が▶の行、のこりが中身。1つのブロックの中の改行も行として分ける */
+function wrapToggle(list) {
+  list = list.filter(b => b && b.isConnected && editor.contains(b));
+  if (!list.length) return null;
+  const first = list[0];
+  if (!canConvert(first)) { toast('この行はトグルにできません（画像だけの行など）'); return null }
+  const before = list.map(b => { const c = b.cloneNode(true); c.classList.remove('blk-sel'); if (!c.classList.length) c.removeAttribute('class'); return c });
+  clearBlockSel();
+  const base = indentLv(first), rest = list.slice(1);
+  const t = first.tagName === 'DETAILS' ? first : convertBlock(first, 'toggle');
+  const sm = t.querySelector(':scope>summary'), body = t.querySelector(':scope>.toggle-body');
+  /* ▶の行に改行があれば、2行目からは中身へ */
+  const lines = sm.innerHTML.split(/<br\s*\/?>/i);
+  const moved = [];
+  if (lines.length > 1) {
+    sm.innerHTML = lines[0].trim() || '<br>';
+    lines.slice(1).forEach(x => { if (x.replace(/&nbsp;/g, ' ').trim()) moved.push(mkP(x)) });
+  }
+  rest.forEach(b => { b.classList.remove('blk-sel'); setIndent(b, Math.max(0, indentLv(b) - base - 1)); moved.push(b) });
+  if (moved.length) {
+    [...body.children].forEach(c => { if (c.tagName === 'P' && isEmptyBlock(c)) c.remove() });
+    body.prepend(...moved);
+  }
+  t.open = true;
+  afterStructure();
+  placeCaret(sm); showHandle(t);
+  toast('トグルにしました', {label:'元に戻す', run: () => {
+    if (!t.isConnected) return;
+    t.replaceWith(...before); afterStructure();
+  }});
+  return t;
+}
+/* 文字を選んでいるときの「トグルにする」：選んだ範囲がかかっているブロックをまとめて */
+function selectedBlocks() {
+  const multi = rangeBlocks(); if (multi) return multi;
+  const s = sel(); if (!s.rangeCount) return [];
+  const b = blockOf(s.anchorNode); return b ? [b] : [];
+}
 function fmtMany(list, cmd) {
   const r = document.createRange();
   r.setStart(list[0], 0); r.setEnd(list[list.length - 1], list[list.length - 1].childNodes.length);
@@ -3470,9 +3515,11 @@ $('blockBar').addEventListener('click', e => {
   const list = bsel, act = btn.dataset.bact;
   if (act === 'type') {
     const items = [{header:`${list.length} 個のブロックの種類を変える`}];
-    KINDS.forEach(([k, i, l]) => items.push({icon: i, label: l, on: list.every(x => kindOf(x) === k), run: () => setBlockSel(convertMany(list, k))}));
+    items.push({icon:'▸', label:'1つのトグルにまとめる', run: () => wrapToggle(list)});
+    KINDS.forEach(([k, i, l]) => items.push({icon: i, label: k === 'toggle' ? 'トグル（1つずつ）' : l, on: list.every(x => kindOf(x) === k), run: () => setBlockSel(convertMany(list, k))}));
     showMenu(btn.getBoundingClientRect(), items); return;
   }
+  if (act === 'toggle') { wrapToggle(list); return }
   if (act === 'bold') return fmtMany(list, 'bold');
   if (act === 'color') { const r = document.createRange(); r.setStart(list[0], 0); r.setEnd(list[list.length - 1], list[list.length - 1].childNodes.length); savedRange = r; openColorPop(btn); return }
   if (act === 'up') return moveMany(list, -1);
