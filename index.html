@@ -4411,7 +4411,25 @@ async function shrinkImage(src) {
      <帳面>/meta.json    … 並び順・タグの色（書くたびに新しくなる＝ほかの PC への「変わったよ」の目印）
      <帳面>/p/<id>.json  … ページ1つ（消したページは {id, del:1, sv}）
    いつもの帳面のフォルダ名は main、ほかは帳面の id */
-const FOLDER_OK = typeof window.showDirectoryPicker === 'function' && SYNC_FULL;
+const APP = !!(window.hikaeApp && window.hikaeApp.app);   // 単独のアプリ（Hikae.exe）で開いているとき
+const FOLDER_OK = (APP || typeof window.showDirectoryPicker === 'function') && SYNC_FULL;
+/* アプリでは、フォルダの読み書きをアプリに頼む（ブラウザのフォルダの部品と同じ形にする） */
+function appDirHandle(dp, name) {
+  const A = window.hikaeApp, J = (a, b) => a.replace(/[\\/]+$/, '') + '\\' + b;
+  const bad = n => !n || /[\\/:*?"<>|]/.test(n) || n === '.' || n === '..';
+  const nf = () => new DOMException('見つかりません', 'NotFoundError');
+  const fileH = (fp, nm, lm0) => ({kind: 'file', name: nm,
+    async getFile() { let lm = lm0; if (lm == null) { const st = await A.stat(fp); if (!st || st.kind !== 'file') throw nf(); lm = st.lm } lm0 = null; return {lastModified: lm, text: () => A.read(fp)} },
+    async createWritable() { const parts = []; return {write: async t => { parts.push(String(t)) }, close: async () => { await A.write(fp, parts.join('')) }} }});
+  const dirH = (d, nm) => ({kind: 'directory', name: nm, appPath: d,
+    async getDirectoryHandle(n, o) { if (bad(n)) throw new TypeError(n); const q = J(d, n), st = await A.stat(q); if (!st) { if (o && o.create) await A.mkdir(q); else throw nf() } else if (st.kind !== 'dir') throw new DOMException('', 'TypeMismatchError'); return dirH(q, n) },
+    async getFileHandle(n, o) { if (bad(n)) throw new TypeError(n); const q = J(d, n), st = await A.stat(q); if (!st) { if (!(o && o.create)) throw nf() } else if (st.kind !== 'file') throw new DOMException('', 'TypeMismatchError'); return fileH(q, n) },
+    async *entries() { for (const e of await A.list(d)) yield [e.name, e.kind === 'dir' ? dirH(J(d, e.name), e.name) : fileH(J(d, e.name), e.name, e.lm)] },
+    async queryPermission() { return await A.allowed(d) ? 'granted' : 'prompt' },
+    async requestPermission() { return await A.allowed(d) ? 'granted' : 'denied' }});
+  return dirH(dp, name);
+}
+if (APP) window.prompt = (m, d) => window.hikaeApp.promptSync(m, d);
 let fRoot = null, fRootId = '', fState = 'off', fErr = '', fProg = '', fBusy = false, fAgain = false, fApplying = false;
 let fLm = {}, fMetaLm = 0, fMetaDirty = false, fTimer = 0, fSaveT = 0, fBooksLm = 0, fLast = 0;
 const fDirty = new Set();
@@ -4569,7 +4587,8 @@ async function folderStart() {
   if (!FOLDER_OK) return;
   const rec = await fhGet();
   if (!rec || !rec.h) { folderShow(); return }
-  fRoot = rec.h; fRootId = rec.id || '';
+  fRoot = rec.h.appPath ? (APP ? appDirHandle(rec.h.appPath, rec.h.name) : null) : rec.h; fRootId = rec.id || '';
+  if (!fRoot) { folderShow(); return }
   const st = store.db ? await store.get('folder').catch(() => null) : null;
   if (st && st.root === fRootId) { fLm = st.lm || {}; fMetaLm = st.metaLm || 0; (st.dirty || []).forEach(id => fDirty.add(id)); fMetaDirty = !!st.meta }
   else { fLm = {}; fMetaLm = 0 }   // この帳面で、このフォルダははじめて → 全部見る
@@ -4584,12 +4603,15 @@ async function folderAsk() {
 }
 async function folderPick() {
   let h;
-  try { h = await window.showDirectoryPicker({id: 'hikae-data', mode: 'readwrite'}) } catch { return }
+  try {
+    if (APP) { const r = await window.hikaeApp.pickDir(); if (!r) return; h = appDirHandle(r.path, r.name) }
+    else h = await window.showDirectoryPicker({id: 'hikae-data', mode: 'readwrite'});
+  } catch { return }
   let hasData = false, other = 0;
   try { for await (const [name] of h.entries()) { if (name === 'books.json' || name === 'main') hasData = true; else if (!/^b[\w-]+$/.test(name) && !/^desktop\.ini$/i.test(name)) other++ } } catch {}
   if (!hasData && other && !confirm(`「${h.name}」にはほかのファイルが入っています。\nヒカエのデータは、ヒカエ専用の空のフォルダに入れるのがおすすめです。\nこのフォルダを使いますか？`)) return;
   fRoot = h; fRootId = 'r' + Date.now().toString(36); fLm = {}; fMetaLm = 0; fBooksLm = 0;
-  await fhSet({h, id: fRootId});
+  await fhSet({h: APP ? {appPath: h.appPath, name: h.name} : h, id: fRootId});
   fState = 'ok'; fErr = ''; folderShow();
   toast(hasData ? `「${h.name}」の中身を読みこんで、この PC の分とあわせます` : `「${h.name}」にノートを書きこみます（はじめは時間がかかります）`, null, 8000);
   folderScan(true);
