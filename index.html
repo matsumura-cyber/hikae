@@ -3818,15 +3818,31 @@ $('sideResize').addEventListener('dblclick', () => { document.documentElement.st
 $('syncBtn').onclick = () => openSyncModal();
 $('syncClose').onclick = () => { $('syncModal').hidden = true };
 $('syncModal').addEventListener('click', e => { if (e.target === $('syncModal')) $('syncModal').hidden = true });
-$('exportBtn').onclick = () => {
+$('exportBtn').onclick = async () => {
   lsSet('personal-notes-lastBackup', String(Date.now()));
   save();
   const d = new Date(), stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
   const parts = ['{"app":"personal-notes","version":3,"exportedAt":' + JSON.stringify(d.toISOString()) + ',"tags":' + JSON.stringify(tagMeta) + ',"pages":['];
   pages.forEach((p, i) => parts.push((i ? ',\n' : '\n') + JSON.stringify(p)));
   parts.push('\n]}');
+  const name = `hikae-backup-${BOOK ? bookName().replace(/[\\/:*?"<>|]/g, '_') + '-' : ''}${stamp}.json`;
+  /* 「📁 フォルダに保存」をしているときは、そのフォルダの「_バックアップ」に置く（保存先をえらばなくてよい） */
+  if (fRoot && fState === 'ok') {
+    try {
+      setStatus('バックアップを書いています…');
+      const dir = await fRoot.getDirectoryHandle('_バックアップ', {create: true});
+      const w = await (await dir.getFileHandle(name, {create: true})).createWritable();
+      let buf = [], n = 0;
+      for (const s of parts) { buf.push(s); n += s.length; if (n > 8e6) { await w.write(buf.join('')); buf = []; n = 0 } }
+      if (buf.length) await w.write(buf.join(''));
+      await w.close();
+      setStatus('保存済み');
+      toast(`「${fRoot.name}／_バックアップ」に保存しました（${name}）`, null, 6000);
+      return;
+    } catch (e) { console.error(e); setStatus('保存済み'); toast('フォルダにバックアップを書けなかったので、ふつうに保存します', null, 6000) }
+  }
   const blob = new Blob(parts, {type:'application/json'});
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `hikae-backup-${BOOK ? bookName().replace(/[\\/:*?"<>|]/g, '_') + '-' : ''}${stamp}.json`; a.click();
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast('バックアップファイルを保存しました');
 };
@@ -4447,7 +4463,12 @@ function appDirHandle(dp, name) {
   const nf = () => new DOMException('見つかりません', 'NotFoundError');
   const fileH = (fp, nm, lm0) => ({kind: 'file', name: nm,
     async getFile() { let lm = lm0; if (lm == null) { const st = await A.stat(fp); if (!st || st.kind !== 'file') throw nf(); lm = st.lm } lm0 = null; return {lastModified: lm, text: () => A.read(fp)} },
-    async createWritable() { const parts = []; return {write: async t => { parts.push(String(t)) }, close: async () => { await A.write(fp, parts.join('')) }} }});
+    async createWritable() {
+      /* 少しずつ書ける版のアプリ（A.append あり）なら 8MB ごとに書く（大きなバックアップを1つの文字にすると、メモリが足りなくなる） */
+      const parts = []; let n = 0, started = false;
+      const flush = async () => { const t = parts.join(''); parts.length = 0; n = 0; if (!started) { await A.write(fp, t); started = true } else await A.append(fp, t) };
+      return {write: async t => { parts.push(String(t)); n += parts[parts.length - 1].length; if (A.append && n > 8e6) await flush() }, close: async () => { if (parts.length || !started) await flush() }};
+    }});
   const dirH = (d, nm) => ({kind: 'directory', name: nm, appPath: d,
     async getDirectoryHandle(n, o) { if (bad(n)) throw new TypeError(n); const q = J(d, n), st = await A.stat(q); if (!st) { if (o && o.create) await A.mkdir(q); else throw nf() } else if (st.kind !== 'dir') throw new DOMException('', 'TypeMismatchError'); return dirH(q, n) },
     async getFileHandle(n, o) { if (bad(n)) throw new TypeError(n); const q = J(d, n), st = await A.stat(q); if (!st) { if (!(o && o.create)) throw nf() } else if (st.kind !== 'file') throw new DOMException('', 'TypeMismatchError'); return fileH(q, n) },
@@ -4661,7 +4682,7 @@ async function folderPick() {
     else h = await window.showDirectoryPicker({id: 'hikae-data', mode: 'readwrite'});
   } catch { return }
   let hasData = false, other = 0;
-  try { for await (const [name] of h.entries()) { if (name === 'books.json' || name === 'main') hasData = true; else if (!/^b[\w-]+$/.test(name) && !/^desktop\.ini$/i.test(name)) other++ } } catch {}
+  try { for await (const [name] of h.entries()) { if (name === 'books.json' || name === 'main') hasData = true; else if (!/^b[\w-]+$/.test(name) && !/^(desktop\.ini|sync\.json|_バックアップ)$/i.test(name)) other++ } } catch {}
   if (!hasData && other && !confirm(`「${h.name}」にはほかのファイルが入っています。\nヒカエのデータは、ヒカエ専用の空のフォルダに入れるのがおすすめです。\nこのフォルダを使いますか？`)) return;
   fRoot = h; fRootId = 'r' + Date.now().toString(36); fLm = {}; fMetaLm = 0; fBooksLm = 0;
   await fhSet({h: APP ? {appPath: h.appPath, name: h.name} : h, id: fRootId});
