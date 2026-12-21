@@ -4219,6 +4219,7 @@ async function syncNow() {
   syncBusy = true; syncAgain = false; syncProg = ''; syncShow();
   try {
     if (document.activeElement === editor || document.activeElement === titleEl) save();
+    if (sync.full || (!sync.inited && syncPending() > 50)) await syncInitMark();
     const stale = new Set(), mine = new Map();
     try { await syncPush(stale) }
     catch (e) {
@@ -4265,20 +4266,43 @@ async function syncLoadBody(id) {
   finally { bodyWait.delete(id) }
 }
 /* つなぐ（PC：受付係のアドレスと合言葉を入れる／スマホ：QR から） */
-async function syncConnect(url, key, pagesUrl) {
+async function syncConnect(url, key, pagesUrl, at) {
   url = String(url || '').trim(); key = String(key || '').trim();
   if (!syncUrlOk(url)) throw Error('受付係のアドレスの形がちがいます（https://script.google.com/macros/s/…/exec）');
   if (!/^[0-9a-f]{40,}$/i.test(key)) throw Error('合言葉の形がちがいます');
   const old = sync;
-  sync = {url, key, rev: 0, dirty: {}, dels: {}, pagesUrl: pagesUrl || (old && old.pagesUrl) || ''};
+  sync = {url, key, rev: 0, dirty: {}, dels: {}, pagesUrl: pagesUrl || (old && old.pagesUrl) || '', full: 1, at: at || Date.now()};
   try { await syncApi({op: 'ping'}) } catch (e) { sync = old; throw e }
-  /* この端末のページはぜんぶ「送るもの」に。ドライブのほうが新しいページは、送るときにドライブが勝つ */
-  pages.forEach(p => { if (!p.sv) p.sv = p.updated || 1; if (!p._lazy) sync.dirty[p.id] = 1 });
-  if (pages.length) { sync.orderDirty = 1; sync.orderSv = 1 }
-  sync.tagsDirty = Object.keys(tagMeta).length ? 1 : 0; sync.tagsSv = 1;
+  try { localStorage.removeItem('hikae-sync-off') } catch {}
   syncSave();
-  if (pages.length) await syncWriteLocal(pages, [], true);
+  await syncAllBooks();   // この端末のほかの帳面も、同じ受付係につなぐ
   syncShow(); syncNow();
+  if (fState === 'ok') folderScan(false);   // フォルダにもつなぎ先を書く（ほかの PC はフォルダをえらぶだけでつながる）
+}
+/* はじめてつないだとき：ドライブにないページと、ドライブより新しいページだけを「送るもの」に入れる
+   （前は全部送っていたので、ページが多いと何時間も「送るのこり」が減らず、スマホの分も受け取れなかった） */
+async function syncInitMark() {
+  syncProg = '同期：ドライブの中身を見ています…'; syncShow();
+  const r = await syncApi({op: 'pull', since: 0});
+  const rem = new Map();
+  (r.pages || []).forEach(m => { if (m && typeof m.id === 'string') rem.set(m.id, m) });
+  const fixed = [];
+  pages.forEach(p => {
+    if (!p.sv) { p.sv = p.updated || 1; fixed.push(p) }
+    if (p._lazy) return;
+    const m = rem.get(p.id);
+    if (!m || (p.sv || 0) > (m.sv || 0)) sync.dirty[p.id] = 1; else delete sync.dirty[p.id];
+  });
+  if (sync.full) {
+    if (pages.length) { sync.orderDirty = 1; sync.orderSv = 1 }
+    sync.tagsDirty = Object.keys(tagMeta).length ? 1 : 0; sync.tagsSv = 1;
+  }
+  delete sync.full; sync.inited = 1; syncSave();
+  if (fixed.length) await syncWriteLocal(fixed, [], false);
+}
+/* この端末のほかの帳面も、今の受付係につなぐ（まだつないでいない帳面と、ちがう受付係の帳面） */
+async function syncAllBooks() {
+  for (const b of bookList()) if (b.id !== BOOK) await bookConnect(b.id, true);
 }
 /* 受付係のアドレスだけ変える（「新しいデプロイ」でアドレスが変わったとき。送り直しはしない）。ほかの帳面も同じアドレスにそろえる */
 async function syncChangeUrl(u) {
@@ -4286,7 +4310,8 @@ async function syncChangeUrl(u) {
   if (!syncUrlOk(u)) throw Error('受付係のアドレスの形がちがいます（https://script.google.com/macros/s/…/exec）');
   const old = sync.url; sync.url = u;
   try { await syncApi({op: 'ping'}) } catch (e) { sync.url = old; throw e }
-  syncSave();
+  sync.at = Date.now(); syncSave();
+  if (fState === 'ok') folderScan(false);
   for (const b of bookList()) {
     if (b.id === BOOK) continue;
     try {
@@ -4298,6 +4323,7 @@ async function syncChangeUrl(u) {
 }
 function syncDisconnect() {
   sync = null; clearTimeout(syncTimer); syncErr = '';
+  lsSet('hikae-sync-off', '1');   // フォルダのつなぎ先で、勝手につなぎ直さない
   if (store.db) store.set('sync', null).catch(() => {});
   syncShow();
 }
@@ -4408,6 +4434,7 @@ async function shrinkImage(src) {
    別の PC でも同じフォルダをえらべば、同じ中身になる（新しく直したほうが残る）。受付係はいらない。
    えらんだフォルダ/
      books.json          … 帳面の一覧
+     sync.json           … スマホとの同期（☁）のつなぎ先＝受付係のアドレスと合言葉（ほかの PC はフォルダをえらぶだけでつながる）
      <帳面>/meta.json    … 並び順・タグの色（書くたびに新しくなる＝ほかの PC への「変わったよ」の目印）
      <帳面>/p/<id>.json  … ページ1つ（消したページは {id, del:1, sv}）
    いつもの帳面のフォルダ名は main、ほかは帳面の id */
@@ -4485,6 +4512,30 @@ async function folderBooks() {
   else fBooksLm = r.lm;
   try { localStorage.removeItem('hikae-books-fdirty') } catch {}
 }
+/* スマホとの同期（☁）のつなぎ先をフォルダとそろえる。つないでいる PC が書き、つないでいない PC はそれを読んで自動でつなぐ */
+let fSyncTried = false, fSyncAuto = null;
+async function folderSyncInfo() {
+  const r = await fRead(fRoot, 'sync.json'), j = r && r.j;
+  const ok = !!(j && syncUrlOk(j.url) && /^[0-9a-f]{40,}$/i.test(String(j.key || '')));
+  if (sync) {
+    if (ok && (j.url !== sync.url || j.key !== sync.key) && (+j.t || 0) > (+sync.at || 0)) {
+      /* ほかの PC で、新しい受付係・合言葉につなぎ直した → こちらもそろえる */
+      try { await syncConnect(j.url, j.key, j.pagesUrl, +j.t); toast('ほかの PC でつなぎ直した同期（☁）の設定にそろえました') } catch (e) { console.warn(e) }
+      return;
+    }
+    if (ok && j.pagesUrl && !sync.pagesUrl) { sync.pagesUrl = j.pagesUrl; syncSave() }
+    if (!ok || j.url !== sync.url || j.key !== sync.key) await fWrite(fRoot, 'sync.json', JSON.stringify({url: sync.url, key: sync.key, pagesUrl: sync.pagesUrl || '', t: +sync.at || Date.now()}));
+    return;
+  }
+  if (!ok || fSyncTried || lsGet('hikae-sync-off')) return;
+  fSyncTried = true; fSyncAuto = j;   // フォルダを読み終わってからつなぐ（先につなぐと、フォルダから読んだページを全部ドライブへ送り直してしまう）
+}
+async function folderSyncAuto() {
+  const j = fSyncAuto; fSyncAuto = null;
+  if (!j || sync) return;
+  try { await syncConnect(j.url, j.key, j.pagesUrl, +j.t || 1); toast('フォルダに入っていた設定で、スマホとの同期（☁）につなぎました', null, 8000) }
+  catch (e) { console.warn(e); toast('フォルダに入っていた設定で同期（☁）につなげませんでした：' + (e.message || e), null, 10000) }
+}
 /* 書く（この PC で変わったページ → フォルダ） */
 async function folderFlush() {
   if (fState !== 'ok' || twoTabs) return;
@@ -4531,6 +4582,7 @@ async function folderScan(full) {
   let changed = 0;
   try {
     await folderBooks();
+    try { await folderSyncInfo() } catch (e) { console.warn(e) }
     /* 書きもらし防止：フォルダに書いたときより新しくなっているページは、もう一度書く */
     pages.forEach(x => { const k = fLm[x.id]; if (k && !x._lazy && (x.sv || 0) > k[1]) fDirty.add(x.id) });
     const {b, p} = await fDir();
@@ -4581,6 +4633,7 @@ async function folderScan(full) {
     fBusy = false; fProg = ''; fSaveState(); folderShow();
     if (changed) { renderSidebar(); if (folderMode || tagMode || galleryMode) renderPage(); else if (selected() && document.activeElement !== editor && document.activeElement !== titleEl) renderPage(); else if (!selected()) { const f = firstAlive(); if (f) openPage(f.id) } }
     if ((fAgain || fDirty.size || fMetaDirty) && !fErr && fState === 'ok') folderSoon(500);
+    if (fSyncAuto) folderSyncAuto();
   }
 }
 async function folderStart() {
@@ -5037,11 +5090,14 @@ async function newBook() {
   switchBook(id);
 }
 /* ドライブ同期をしているなら、その帳面も同じ受付係につなぐ（ドライブには「ヒカエ同期_<id>」フォルダができる） */
-async function bookConnect(id) {
+async function bookConnect(id, force) {
   if (!sync) return;
   try {
     const db = await openBookDb(id);
-    await idbDo(db, 'kv', 'readwrite', async tx => { const kv = tx.objectStore('kv'), s = await idbReq(kv.get('sync')); if (!s || !s.url) kv.put({url: sync.url, key: sync.key, pagesUrl: sync.pagesUrl || '', rev: 0, dirty: {}, dels: {}}, 'sync') });
+    await idbDo(db, 'kv', 'readwrite', async tx => {
+      const kv = tx.objectStore('kv'), s = await idbReq(kv.get('sync'));
+      if (!s || !s.url || (force && (s.url !== sync.url || s.key !== sync.key))) kv.put({url: sync.url, key: sync.key, pagesUrl: sync.pagesUrl || '', rev: 0, dirty: {}, dels: {}, full: 1, at: sync.at || Date.now()}, 'sync');
+    });
     db.close();
   } catch (e) { console.error(e) }
 }
