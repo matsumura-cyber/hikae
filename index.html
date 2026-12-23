@@ -129,6 +129,11 @@ header{position:sticky;top:0;z-index:20;height:48px;display:flex;align-items:cen
 .hbtn:hover{background:var(--hover);color:var(--text)}
 #menu{display:none}
 body.side-collapsed #menu{display:block}
+/* 単独のアプリ：Windows のバーがないので、上の段をつかんで窓を動かす。右上は −□✕ の分をあける
+   （drag の所は上に何か重なってもクリックが窓に取られるので、重なるものは no-drag にする） */
+.noframe header,.noframe #brand{-webkit-app-region:drag}
+.noframe header button,.noframe header input,.noframe header [contenteditable],.noframe #brand button,.noframe body>:not(#app),.noframe aside.open~main header{-webkit-app-region:no-drag}
+.noframe header{padding-right:calc(100vw - env(titlebar-area-x,0px) - env(titlebar-area-width,calc(100vw - 140px)) + 8px)}
 #crumb{display:flex;align-items:center;min-width:0;overflow:hidden;white-space:nowrap;color:var(--muted)}
 #crumb button,#crumb .static{padding:4px 8px;border-radius:var(--r-sm);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #crumb button:last-child,#crumb .static{color:var(--text)}
@@ -3795,7 +3800,17 @@ function applyTheme() {
   const t = lsGet(THEME_KEY) || 'auto';
   if (t === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
   $('themeLabel').textContent = {auto:'自動', light:'ライト', dark:'ダーク'}[t] || '自動';
+  titleBarColor();
 }
+/* 単独のアプリ：右上の −□✕ をテーマの色に合わせる（前の版のアプリには titleBar がないので、何もしない） */
+function titleBarColor() {
+  const A = window.hikaeApp; if (!A || !A.titleBar) return;
+  document.documentElement.classList.add('noframe');
+  const cs = getComputedStyle(document.documentElement), c = n => { const v = cs.getPropertyValue(n).trim(); return /^#[0-9a-f]{3}$/i.test(v) ? '#' + [...v.slice(1)].map(x => x + x).join('') : v };
+  A.titleBar(c('--bg'), c('--muted'));
+}
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change', titleBarColor);
+{ let t = 0; window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(titleBarColor, 100) }) }   // 文字の大きさ（Ctrl＋＋）を変えたとき
 $('themeBtn').onclick = () => { const order = ['auto','light','dark'], t = lsGet(THEME_KEY) || 'auto'; lsSet(THEME_KEY, order[(order.indexOf(t) + 1) % 3]); applyTheme() };
 
 /* サイドバーの幅（右のふちをドラッグ。ダブルクリックで元にもどす） */
